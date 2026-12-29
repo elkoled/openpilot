@@ -10,6 +10,7 @@
 #include <fstream>
 #include <memory>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
@@ -44,6 +45,7 @@ constexpr uint64_t TSS3_STATE_POLL_NS = 10ULL * 1000ULL * 1000ULL;
 constexpr uint64_t TSS3_PARAM_POLL_NS = 250ULL * 1000ULL * 1000ULL;
 constexpr char TSS3_NATIVE_CATCH_PATH[] = "/tmp/tss3-oracle-native-catch.json";
 constexpr char TSS3_NATIVE_NOTIFY_PATH[] = "/tmp/tss3-oracle-native-catch.sock";
+constexpr char TSS3_WARM_WORKER_PATH[] = "/tmp/tss3-oracle-warm-worker.sock";
 // Mirrors ToyotaSafetyFlags.TSS3 in opendbc/car/toyota/values.py. Any Toyota
 // platform OpenDBC marks TSS3 sets this safety param bit, so the catcher
 // follows the platform list instead of matching one car.
@@ -147,6 +149,8 @@ private:
 
   bool tss3_auto_enabled() {
     if (!params_.getBool("Tss3OracleAutoArm")) return false;
+    struct stat st = {};
+    if (stat(TSS3_WARM_WORKER_PATH, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
     const std::string cp_bytes = params_.get("CarParamsPersistent");
     if (cp_bytes.empty()) return false;
     try {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -248,7 +249,18 @@ def _run_bringup(native_catch_path: Path, native_catch: dict[str, Any], *, catch
   try:
     assert proc.stdout is not None
     with log_path.open("w", encoding="utf-8") as log:
-      for raw in proc.stdout:
+      while True:
+        if _exit_requested:
+          _terminate_child()
+          break
+        ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+        if not ready:
+          if proc.poll() is not None:
+            break
+          continue
+        raw = proc.stdout.readline()
+        if not raw:
+          break
         log.write(raw)
         log.flush()
         row = report.feed(raw)
@@ -263,7 +275,14 @@ def _run_bringup(native_catch_path: Path, native_catch: dict[str, Any], *, catch
             backend_error=row["error"],
           )
 
-    returncode = proc.wait()
+    try:
+      returncode = proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+      try:
+        os.killpg(proc.pid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
+      returncode = proc.wait()
   finally:
     with _child_lock:
       _child = None

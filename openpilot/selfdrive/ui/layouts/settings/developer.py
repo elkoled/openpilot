@@ -98,7 +98,7 @@ class DeveloperLayout(Widget):
       description=lambda: tr(DESCRIPTIONS["tss3_oracle_auto"]),
       initial_state=self._params.get_bool("Tss3OracleAutoArm"),
       callback=self._on_tss3_oracle_auto_arm,
-      enabled=lambda: ui_state.is_offroad() and not ui_state.engaged and self._oracle_kit_ready,
+      enabled=lambda: ui_state.is_offroad() and not ui_state.engaged and (self._oracle_kit_ready or self._params.get_bool("Tss3OracleAutoArm")),
     )
 
     self._tss3_oracle_button = button_item(

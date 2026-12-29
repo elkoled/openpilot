@@ -191,7 +191,7 @@ class DeveloperLayoutMici(NavScroller):
     oracle_visible = not ui_state.is_release and tss3
     self._tss3_oracle_auto_toggle.set_visible(oracle_visible)
     self._tss3_oracle_auto_toggle.set_enabled(
-      lambda: ui_state.is_offroad() and not ui_state.engaged and self._oracle_kit_ready
+      lambda: ui_state.is_offroad() and not ui_state.engaged and (self._oracle_kit_ready or ui_state.params.get_bool("Tss3OracleAutoArm"))
     )
     self._tss3_oracle_button.set_visible(oracle_visible)
     self._tss3_oracle_button.set_enabled(lambda: ui_state.is_offroad() and not ui_state.engaged)
