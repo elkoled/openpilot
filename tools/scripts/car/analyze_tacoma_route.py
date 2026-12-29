@@ -431,15 +431,20 @@ def load_route_or_log(
     mpath = p.with_name(p.name.removesuffix(".can.zst") + ".manifest.json")
     if mpath.is_file():
       try:
-        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        parsed = json.loads(mpath.read_text(encoding="utf-8"))
+        manifest = parsed if isinstance(parsed, dict) else None
       except (OSError, json.JSONDecodeError):
         manifest = None
-      for v in manifest.get("uds", {}).get("vin", {}).values():
-        if isinstance(v, dict):
-          cand = v.get("vin", "")
-          if cand and cand != VIN_UNKNOWN and is_valid_vin(cand):
-            car_vin = cand
-            break
+      if isinstance(manifest, dict):
+        uds_vin = manifest.get("uds", {})
+        vin_map = uds_vin.get("vin", {}) if isinstance(uds_vin, dict) else {}
+        if isinstance(vin_map, dict):
+          for v in vin_map.values():
+            if isinstance(v, dict):
+              cand = v.get("vin", "")
+              if cand and cand != VIN_UNKNOWN and is_valid_vin(cand):
+                car_vin = cand
+                break
 
   for msg in lr:
     which = msg.which()

@@ -61,8 +61,8 @@ def check_can_scan_uds(ui_state: Any) -> tuple[bool, str]:
       return False, "waiting for carState"
   sm_data = getattr(sm, "data", sm)
   cp = sm["carParams"] if "carParams" in sm_data else getattr(ui_state, "CP", None)
-  car_name = getattr(cp, "carName", "") if cp is not None else ""
-  if not car_name or car_name == "mock":
+  brand = getattr(cp, "brand", "") if cp is not None else ""
+  if not brand or brand == "mock":
     return False, "cannot verify Park (MOCK)"
   if not sm.alive.get("carState", False) or not sm.valid.get("carState", False):
     return False, "carState not valid"
@@ -147,7 +147,6 @@ class TacomaPortRunner:
     self._worker: threading.Thread | None = None
     self._wizard: TacomaWizardSession | None = None
     self._last_prefix: Path | None = None
-    self._session_uds: dict[str, Any] | None = None
     self._status: dict[str, Any] = {
       "busy": False,
       "action": "idle",
@@ -254,9 +253,7 @@ class TacomaPortRunner:
           uds = uds_fn(precheck_fn=can_scan_fn, engaged_fn=engaged_fn)
         else:
           uds = uds_fn()
-        with self._lock:
-          self._session_uds = uds
-        mpath = self._merge_manifest({"uds": uds})
+        mpath = self._merge_manifest({"uds": uds}, prefix=self._new_prefix())
         self._set(
           busy=False,
           action="uds",
@@ -287,7 +284,7 @@ class TacomaPortRunner:
     def _run():
       try:
         census = census_fn(duration_s)
-        mpath = self._merge_manifest({"census": census})
+        mpath = self._merge_manifest({"census": census}, prefix=self._new_prefix())
         self._set(
           busy=False,
           action="census",
@@ -319,14 +316,10 @@ class TacomaPortRunner:
       if self._status["busy"] or self._wizard is not None:
         return False
       self._status["busy"] = True
-      session_uds = self._session_uds
 
     wiz: TacomaWizardSession | None = None
     try:
       prefix = self._new_prefix()
-      if session_uds is not None:
-        # Carry forward this session's UDS scan into the wizard's exact sibling manifest
-        self._merge_manifest({"uds": session_uds}, prefix=prefix)
       wiz = TacomaWizardSession(prefix)
       wiz.start()
       wst = wiz.status()
@@ -426,6 +419,18 @@ class TacomaPortRunner:
             action="wizard",
             title="Guided capture error",
             detail=err,
+            error=True,
+            done=False,
+            wizard_running=False,
+            wizard_step_active=False,
+            output_path=str(can_path),
+          )
+        elif packets == 0:
+          self._set(
+            busy=False,
+            action="wizard",
+            title="No CAN frames recorded",
+            detail=f"0 CAN batches received ({can_path.name}). Check harness connection and ignition.",
             error=True,
             done=False,
             wizard_running=False,

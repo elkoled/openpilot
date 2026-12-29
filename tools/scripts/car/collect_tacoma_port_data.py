@@ -37,53 +37,93 @@ from openpilot.system.hardware.hardwared import TACOMA_SCAN_OFFROAD_HOLD_PATH
 from tools.scripts.car.analyze_tacoma_route import classify_eps_f181
 
 DIRECT_PANDA_LEASE_LOCK_PATH = Path("/tmp/openpilot-pandad-direct-lease.lock")
-BUS0_STANDSTILL_SNIFF_S = 0.35
+BUS0_STANDSTILL_SNIFF_S = 1.2
+BUS0_WHEEL_SPEED_STALE_S = 2.0
 MAX_PARKED_WHEEL_SPEED_KPH = 0.5
 
 
 class VehicleNotParkedError(RuntimeError):
-  """Raised when live bus-0 CAN shows movement or non-Park gear during UDS scanning."""
+  """Raised when live bus-0 CAN shows movement, missing Park/speed, or non-Park gear during UDS scanning."""
 
 
 class _Bus0StandstillGuard:
-  """Fail-closed wire monitor using Toyota TSS3 bus-0 wheel speed and gear packets."""
+  """Fail-closed, latched wire monitor using Toyota TSS3 bus-0 wheel speed and gear packets."""
 
-  def __init__(self, is_safe_fn: Callable[[], tuple[bool, str]] | None = None):
+  def __init__(self, is_safe_fn: Callable[[], tuple[bool, str]] | None = None, *, require_bus0_park: bool = True):
     self._is_safe_fn = is_safe_fn
+    self._require_bus0_park = require_bus0_park
     self._cp = CANParser(
       "toyota_tss3_pt_generated",
       [("WHEEL_SPEEDS", 0), ("GEAR_PACKET", 0), ("GEAR_PACKET_HYBRID", 0)],
       bus=0,
     )
+    self._aborted_reason: str | None = None
+    self._ws_seen_parked = False
+    self._gear_seen_park = False
+    self._last_ws_mono: float | None = None
+
+  def _abort(self, reason: str) -> None:
+    if self._aborted_reason is None:
+      self._aborted_reason = reason
+    raise VehicleNotParkedError(self._aborted_reason)
+
+  def check_aborted(self) -> None:
+    if self._aborted_reason is not None:
+      raise VehicleNotParkedError(self._aborted_reason)
 
   def check_external(self) -> None:
+    self.check_aborted()
     if self._is_safe_fn is not None:
       ok, reason = self._is_safe_fn()
       if not ok:
-        raise VehicleNotParkedError(f"UDS scan blocked: {reason}")
+        self._abort(f"UDS scan blocked: {reason}")
+    if self._require_bus0_park and self._last_ws_mono is not None:
+      if time.monotonic() - self._last_ws_mono > BUS0_WHEEL_SPEED_STALE_S:
+        self._abort("Bus-0 wheel speed signal went stale - UDS scan aborted")
+
+  def require_initial_confirmation(self) -> None:
+    self.check_external()
+    if self._require_bus0_park and not (self._ws_seen_parked and self._gear_seen_park):
+      missing = []
+      if not self._ws_seen_parked:
+        missing.append("WHEEL_SPEEDS (0x0AA)")
+      if not self._gear_seen_park:
+        missing.append("Park gear (0x3BF/0x127)")
+      self._abort("Could not confirm 0 kph + Park on bus 0 before UDS scan (missing " + ", ".join(missing) + ")")
 
   def check_frames(self, raw_frames: list[tuple[int, bytes, int]]) -> None:
     self.check_external()
     bus0 = [(addr, bytes(dat), src) for addr, dat, src in raw_frames if src == 0 and addr in (0x0AA, 0x3BF, 0x127)]
     if not bus0:
       return
-    updated = self._cp.update([(int(time.monotonic() * 1e9), bus0)])
+    now = time.monotonic()
+    updated = self._cp.update([(int(now * 1e9), bus0)])
 
     if 0x0AA in updated:
-      ws = self._cp.vl["WHEEL_SPEEDS"]
-      max_kph = max(abs(ws["WHEEL_SPEED_FL"]), abs(ws["WHEEL_SPEED_FR"]), abs(ws["WHEEL_SPEED_RL"]), abs(ws["WHEEL_SPEED_RR"]))
+      ws_all = self._cp.vl_all["WHEEL_SPEEDS"]
+      speeds = (
+        list(ws_all["WHEEL_SPEED_FL"]) + list(ws_all["WHEEL_SPEED_FR"]) +
+        list(ws_all["WHEEL_SPEED_RL"]) + list(ws_all["WHEEL_SPEED_RR"])
+      )
+      max_kph = max((abs(v) for v in speeds), default=0.0)
       if max_kph > MAX_PARKED_WHEEL_SPEED_KPH:
-        raise VehicleNotParkedError(f"Vehicle moving ({max_kph:.1f} kph) - UDS scan aborted")
+        self._abort(f"Vehicle moving ({max_kph:.1f} kph) - UDS scan aborted")
+      self._ws_seen_parked = True
+      self._last_ws_mono = now
 
     if 0x3BF in updated:
-      gear = int(self._cp.vl["GEAR_PACKET"]["GEAR"])
-      if gear != 128:
-        raise VehicleNotParkedError(f"Vehicle not in Park (0x3BF gear={gear}) - UDS scan aborted")
+      for g in self._cp.vl_all["GEAR_PACKET"]["GEAR"]:
+        gear = int(g)
+        if gear != 128:
+          self._abort(f"Vehicle not in Park (0x3BF gear={gear}) - UDS scan aborted")
+      self._gear_seen_park = True
 
     if 0x127 in updated:
-      gear = int(self._cp.vl["GEAR_PACKET_HYBRID"]["GEAR"])
-      if gear != 0:
-        raise VehicleNotParkedError(f"Vehicle not in Park (0x127 gear={gear}) - UDS scan aborted")
+      for g in self._cp.vl_all["GEAR_PACKET_HYBRID"]["GEAR"]:
+        gear = int(g)
+        if gear != 0:
+          self._abort(f"Vehicle not in Park (0x127 gear={gear}) - UDS scan aborted")
+      self._gear_seen_park = True
 
 EXT_DIAG_REQUEST = b'\x10\x03'
 EXT_DIAG_RESPONSE = b'\x50\x03'
@@ -236,16 +276,26 @@ def direct_panda_lease(timeout_s: float = 5.0, offroad_wait_s: float = 6.0):
     if native_pids and not wrapper_pids:
       raise RuntimeError("Native pandad is running without its managed wrapper. Stop pandad before direct UDS scan.")
 
-    # Cleanly take openpilot offroad via hardwared before pausing pandad if card is running
+    # Always hold openpilot offroad during a direct Panda lease so card cannot run or start mid-scan
+    with atomic_write(str(TACOMA_SCAN_OFFROAD_HOLD_PATH), "w", overwrite=True) as f:
+      f.write(lease + "\n")
+    hold_written = True
     if card_is_running():
-      with atomic_write(str(TACOMA_SCAN_OFFROAD_HOLD_PATH), "w", overwrite=True) as f:
-        f.write(lease + "\n")
-      hold_written = True
       deadline = time.monotonic() + offroad_wait_s
       while card_is_running() and time.monotonic() < deadline:
         time.sleep(0.1)
       if card_is_running():
         raise RuntimeError("Timed out waiting for card to go offroad before direct Panda lease.")
+
+    # Re-check lease ownership right before claiming in case a foreign lease arrived during offroad wait
+    existing = _existing_live_lease(DIRECT_PANDA_LEASE_PATH)
+    if existing is not None:
+      raise RuntimeError("Another process already holds the direct Panda lease.")
+
+    wrapper_pids = _matching_pids("openpilot.selfdrive.pandad.pandad")
+    native_pids = _matching_pids(r"(^|/)pandad$")
+    if native_pids and not wrapper_pids:
+      raise RuntimeError("Native pandad is running without its managed wrapper. Stop pandad before direct UDS scan.")
 
     if wrapper_pids:
       with atomic_write(str(DIRECT_PANDA_LEASE_PATH), "w", overwrite=True) as f:
@@ -294,6 +344,15 @@ def direct_panda_lease(timeout_s: float = 5.0, offroad_wait_s: float = 6.0):
           DIRECT_PANDA_LEASE_PATH.unlink(missing_ok=True)
       except FileNotFoundError:
         pass
+      # Give pandad a brief moment to see the release before lifting the offroad hold
+      release_deadline = time.monotonic() + 1.0
+      while time.monotonic() < release_deadline:
+        try:
+          if DIRECT_PANDA_LEASE_READY_PATH.read_text(encoding="utf-8").strip() != lease:
+            break
+        except FileNotFoundError:
+          break
+        time.sleep(0.02)
     if hold_written:
       try:
         if TACOMA_SCAN_OFFROAD_HOLD_PATH.read_text(encoding="utf-8").strip() == lease:
@@ -304,14 +363,18 @@ def direct_panda_lease(timeout_s: float = 5.0, offroad_wait_s: float = 6.0):
       fcntl.flock(lock_fd, fcntl.LOCK_UN)
     finally:
       os.close(lock_fd)
-    if cleanup_errors and primary_exc is None:
-      raise RuntimeError("Panda restore failed after scan: " + ", ".join(cleanup_errors))
+    if cleanup_errors:
+      detail = ", ".join(cleanup_errors)
+      if primary_exc is None:
+        raise RuntimeError("Panda restore failed after scan: " + detail)
+      raise RuntimeError(f"{type(primary_exc).__name__}: {primary_exc} (Panda restore failed: {detail})") from primary_exc
 
 
 def run_direct_panda_uds_sweep(
   timeout_s: float = 5.0,
   precheck_fn: Callable[[], tuple[bool, str]] | None = None,
   engaged_fn: Callable[[], bool] | None = None,
+  require_bus0_park: bool = True,
 ) -> dict:
   """Run the full 11-bit P5 + 29-bit P6 UDS, EPS CPU, and DTC sweep using a direct Panda lease."""
   if precheck_fn is not None:
@@ -324,7 +387,10 @@ def run_direct_panda_uds_sweep(
       return False, "openpilot engaged"
     return True, ""
 
-  guard = _Bus0StandstillGuard(is_safe_fn=_not_engaged if engaged_fn is not None else None)
+  guard = _Bus0StandstillGuard(
+    is_safe_fn=_not_engaged if engaged_fn is not None else None,
+    require_bus0_park=require_bus0_park,
+  )
   with direct_panda_lease(timeout_s=timeout_s) as panda:
     for bus in range(3):
       panda.set_canfd_auto(bus, False)
@@ -332,18 +398,20 @@ def run_direct_panda_uds_sweep(
     pending_rx: list[tuple[int, bytes, int]] = []
 
     def _poll_panda_rx() -> list[tuple[int, bytes, int]]:
+      guard.check_external()
       raw = panda.can_recv()
       if raw:
         guard.check_frames(raw)
         pending_rx.extend(raw)
       return raw
 
-    # Passive standstill and Park check before sending any diagnostic frame
+    # Passive standstill and Park confirmation before sending any diagnostic frame
     panda.can_clear(0xFFFF)
     sniff_end = time.monotonic() + BUS0_STANDSTILL_SNIFF_S
     while time.monotonic() < sniff_end:
       guard.check_frames(panda.can_recv())
       time.sleep(0.01)
+    guard.require_initial_confirmation()
 
     def can_recv(wait_for_one: bool = False) -> list[list[CanData]]:
       guard.check_external()
@@ -386,7 +454,9 @@ def run_direct_panda_uds_sweep(
       panda.can_clear(0xFFFF)
       return True
 
-    return query_uds_sweep(can_recv, can_send, set_obd)
+    result = query_uds_sweep(can_recv, can_send, set_obd)
+    guard.check_aborted()
+    return result
 
 
 class BoundedObdMux:
@@ -786,6 +856,7 @@ def main() -> None:
   parser.add_argument("--census-seconds", type=float, default=10.0, help="Passive CAN census duration")
   parser.add_argument("--uds", action="store_true", help="Run active 11-bit + 29-bit UDS sweep")
   parser.add_argument("--direct-panda", action="store_true", help="Lease Panda directly from pandad for --uds (works without stopping card)")
+  parser.add_argument("--allow-no-bus0-park", action="store_true", help="Bench-only: skip initial bus-0 0x0AA + Park check for --direct-panda")
   parser.add_argument("--force-uds", action="store_true", help="Run --uds even if card appears running")
   parser.add_argument("--wizard", action="store_true", help="Run scripted Tacoma bookmark capture")
   parser.add_argument("--non-interactive", action="store_true", help="Skip vehicle manifest prompt")
@@ -801,7 +872,7 @@ def main() -> None:
   if args.uds:
     if args.direct_panda:
       print("Leasing Panda directly for 11-bit P5 + 29-bit P6 UDS sweep...")
-      report["uds"] = run_direct_panda_uds_sweep()
+      report["uds"] = run_direct_panda_uds_sweep(require_bus0_park=not args.allow_no_bus0_park)
     else:
       if card_is_running() and not args.force_uds:
         raise SystemExit("Refusing --uds while selfdrive.car.card is running (use --direct-panda or stop card).")

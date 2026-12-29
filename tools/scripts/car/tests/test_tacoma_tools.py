@@ -1,4 +1,3 @@
-import json
 import os
 import tempfile
 import time
@@ -8,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from opendbc.can import CANPacker
-from opendbc.car.structs import CarState
+from opendbc.car.structs import CarParams, CarState
 from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota.tss3 import SIGNER_SID
 from opendbc.car.toyota.values import CAR, DBC
@@ -24,6 +23,7 @@ from tools.scripts.car.analyze_tacoma_route import (
   analyze_can_frames,
   classify_eps_f181,
   decode_tacoma_vin,
+  load_route_or_log,
 )
 from tools.scripts.car.collect_tacoma_port_data import (
   VehicleNotParkedError,
@@ -285,29 +285,36 @@ class TestTacomaTools(unittest.TestCase):
         time.sleep(0.01)
       snap = runner.snapshot()
       self.assertTrue(snap["done"])
-      self.assertIn("SINGLE_CPU", snap["detail"])
       analysis_path = Path(snap["output_path"])
       self.assertTrue(analysis_path.is_file())
-      saved = json.loads(analysis_path.read_text(encoding="utf-8"))
-      self.assertEqual(saved["eps_architecture"]["architecture"], "single_cpu")
+      # Separate UDS and CAN manifests must not cross-contaminate each other
+      self.assertEqual(len(list(out_dir.glob("*.manifest.json"))), 2)
 
   def test_uds_parked_guards_and_bus0_monitor(self):
     packer = CANPacker(DBC[CAR.TOYOTA_TACOMA_TSS3]["pt"])
 
-    # Bus-0 wire monitor allows 0 kph + Park
-    guard = _Bus0StandstillGuard()
+    # Empty bus must fail closed on require_initial_confirmation()
+    empty_guard = _Bus0StandstillGuard(require_bus0_park=True)
+    with self.assertRaises(VehicleNotParkedError):
+      empty_guard.require_initial_confirmation()
+
+    # Bus-0 wire monitor allows 0 kph + Park and satisfies initial confirmation
+    guard = _Bus0StandstillGuard(require_bus0_park=True)
     ws_addr, ws_dat, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {
       "WHEEL_SPEED_FL": 0.0, "WHEEL_SPEED_FR": 0.0, "WHEEL_SPEED_RL": 0.0, "WHEEL_SPEED_RR": 0.0,
     })
     gp_addr, gp_dat, _ = packer.make_can_msg("GEAR_PACKET", 0, {"GEAR": 128})
     guard.check_frames([(ws_addr, ws_dat, 0), (gp_addr, gp_dat, 0)])
+    guard.require_initial_confirmation()
 
-    # Moving wheel speed aborts immediately
+    # Moving frame followed by stopped frame in the same batch must STILL abort and latch
     ws_m_addr, ws_m_dat, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {
       "WHEEL_SPEED_FL": 5.0, "WHEEL_SPEED_FR": 5.0, "WHEEL_SPEED_RL": 5.0, "WHEEL_SPEED_RR": 5.0,
     })
     with self.assertRaises(VehicleNotParkedError):
-      guard.check_frames([(ws_m_addr, ws_m_dat, 0)])
+      guard.check_frames([(ws_m_addr, ws_m_dat, 0), (ws_addr, ws_dat, 0)])
+    with self.assertRaises(VehicleNotParkedError):
+      guard.check_aborted()
 
     # Non-Park gas gear (0x3BF Drive=16) aborts immediately
     gp_d_addr, gp_d_dat, _ = packer.make_can_msg("GEAR_PACKET", 0, {"GEAR": 16})
@@ -319,24 +326,18 @@ class TestTacomaTools(unittest.TestCase):
     with self.assertRaises(VehicleNotParkedError):
       _Bus0StandstillGuard().check_frames([(gh_d_addr, gh_d_dat, 0)])
 
-    # UI check_can_scan_uds fails closed on MOCK, stale carState, Drive, and engaged
-    def make_ui(*, offroad=False, engaged=False, car_name="toyota", recv_cs=True, recv_cp=True,
+    # UI check_can_scan_uds uses real CarParams.brand and fails closed on MOCK, stale carState, Drive, and engaged
+    def make_ui(*, offroad=False, engaged=False, brand="toyota", recv_cs=True, recv_cp=True,
                 alive=True, valid=True, standstill=True, v_ego=0.0, gear=CarState.GearShifter.park):
-      sm = SimpleNamespace(
-        data={
-          "carParams": SimpleNamespace(carName=car_name),
-          "carState": SimpleNamespace(standstill=standstill, vEgo=v_ego, gearShifter=gear),
-        },
-        alive={"carState": alive},
-        valid={"carState": valid},
-      )
-      sm.__getitem__ = lambda _self, k: _self.data[k]
-      # Support sm[k] cleanly on a dict-like object
+      cp = CarParams.new_message(brand=brand)
       class FakeSM:
         def __init__(self):
-          self.data = sm.data
-          self.alive = sm.alive
-          self.valid = sm.valid
+          self.data = {
+            "carParams": cp,
+            "carState": SimpleNamespace(standstill=standstill, vEgo=v_ego, gearShifter=gear),
+          }
+          self.alive = {"carState": alive}
+          self.valid = {"carState": valid}
 
         def __getitem__(self, k):
           return self.data[k]
@@ -349,9 +350,9 @@ class TestTacomaTools(unittest.TestCase):
       )
 
     self.assertTrue(check_can_scan_uds(make_ui(offroad=True))[0])
-    self.assertTrue(check_can_scan_uds(make_ui(offroad=False))[0])
+    self.assertTrue(check_can_scan_uds(make_ui(offroad=False, brand="toyota"))[0])
     self.assertFalse(check_can_scan_uds(make_ui(engaged=True))[0])
-    self.assertFalse(check_can_scan_uds(make_ui(car_name="mock"))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(brand="mock"))[0])
     self.assertFalse(check_can_scan_uds(make_ui(recv_cs=False))[0])
     self.assertFalse(check_can_scan_uds(make_ui(alive=False))[0])
     self.assertFalse(check_can_scan_uds(make_ui(valid=False))[0])
@@ -412,6 +413,11 @@ class TestTacomaTools(unittest.TestCase):
           with direct_panda_lease():
             pass
 
+        # Cleanup failure must ALSO surface when the body itself raises (e.g. movement abort)
+        with self.assertRaisesRegex(RuntimeError, "Panda restore failed"):
+          with direct_panda_lease():
+            raise VehicleNotParkedError("moved")
+
   def test_runner_singleton_wizard_errors_pairing_and_check_counts(self):
     self.assertIs(get_tacoma_port_runner(), get_tacoma_port_runner())
 
@@ -469,6 +475,35 @@ class TestTacomaTools(unittest.TestCase):
       self.assertTrue(snap["error"])
       self.assertFalse(snap["done"])
       self.assertIn("disk full", snap["detail"])
+
+      # Zero-packet wizard must report an error instead of saved
+      class EmptyWizard:
+        can_path = out_dir / "empty.can.zst"
+
+        def stop(self):
+          return self.can_path, 0, None
+
+        def status(self):
+          return {"step_idx": 0, "total": 10, "step_id": "s", "desc": "d", "active": False, "packets": 0, "error": None}
+
+      runner._wizard = EmptyWizard()
+      runner.wizard_finish(block=True)
+      snap = runner.snapshot()
+      self.assertTrue(snap["error"])
+      self.assertFalse(snap["done"])
+      self.assertIn("No CAN frames", snap["title"])
+
+      # Corrupt and non-dict sibling manifests must not crash load_route_or_log
+      import zstandard as zstd
+      zst_path = out_dir / "corrupt_sibling.can.zst"
+      zst_path.write_bytes(zstd.ZstdCompressor().compress(b""))
+      sib_manifest = out_dir / "corrupt_sibling.manifest.json"
+      for bad_text in ("{corrupt json", "[]", "null"):
+        sib_manifest.write_text(bad_text, encoding="utf-8")
+        frames, vin, _fw, _rel, man, _rm = load_route_or_log(str(zst_path))
+        self.assertEqual(frames, [])
+        self.assertEqual(vin, "")
+        self.assertIsNone(man)
 
 
 if __name__ == "__main__":
