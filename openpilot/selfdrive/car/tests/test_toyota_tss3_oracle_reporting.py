@@ -150,17 +150,23 @@ class TestOracleLifecycleGuards(unittest.TestCase):
 
 class TestOracleRearmReporting(unittest.TestCase):
   def test_worker_readiness_does_not_erase_previous_result(self):
-    with patch.object(auto, "_stop_warm_worker"), \
-         patch.object(auto, "_exit_requested", False), \
-         patch.object(auto, "_warm_worker", None), \
-         patch.object(auto, "oracle_kit_compatibility", return_value=(True, "")), \
-         patch.object(auto, "WARM_WORKER_PATH", Mock(is_socket=Mock(return_value=True))), \
-         patch.object(auto.subprocess, "Popen", return_value=Mock(poll=Mock(return_value=None))), \
-         patch.object(auto, "_write_status") as write_status:
-      self.assertTrue(auto._start_warm_worker(publish_ready_status=False))
-      write_status.assert_not_called()
-      self.assertTrue(auto._start_warm_worker())
-      self.assertEqual(write_status.call_args.args[0], "armed")
+    with tempfile.TemporaryDirectory() as td:
+      pid_path = Path(td) / "warm.pid"
+      mock_sock = Mock(is_socket=Mock(return_value=True), stat=Mock(return_value=Mock(st_ino=12345)))
+      with patch.object(auto, "_stop_warm_worker"), \
+           patch.object(auto, "_exit_requested", False), \
+           patch.object(auto, "_warm_worker", None), \
+           patch.object(auto, "oracle_kit_compatibility", return_value=(True, "")), \
+           patch.object(auto, "WARM_WORKER_PATH", mock_sock), \
+           patch.object(auto, "WARM_WORKER_PID_PATH", pid_path), \
+           patch.object(auto, "_proc_start_ticks", return_value=98765), \
+           patch.object(auto.subprocess, "Popen", return_value=Mock(pid=4321, poll=Mock(return_value=None))), \
+           patch.object(auto, "_write_status") as write_status:
+        self.assertTrue(auto._start_warm_worker(publish_ready_status=False))
+        write_status.assert_not_called()
+        self.assertEqual(pid_path.read_text(encoding="utf-8").strip(), "4321 98765 12345")
+        self.assertTrue(auto._start_warm_worker())
+        self.assertEqual(write_status.call_args.args[0], "armed")
 
 
 if __name__ == "__main__":

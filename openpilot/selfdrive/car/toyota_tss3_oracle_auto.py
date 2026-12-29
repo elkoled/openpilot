@@ -83,6 +83,18 @@ def _stop_warm_worker() -> None:
   WARM_WORKER_PATH.unlink(missing_ok=True)
 
 
+def _proc_start_ticks(pid: int) -> int | None:
+  try:
+    line = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    _, rest = line.rsplit(")", 1)
+    fields = rest.split()
+    if len(fields) < 20 or fields[0] in ("Z", "X", "x"):
+      return None
+    return int(fields[19])
+  except (OSError, ValueError):
+    return None
+
+
 def _start_warm_worker(*, publish_ready_status: bool = True) -> bool:
   global _warm_worker
   _stop_warm_worker()
@@ -117,8 +129,16 @@ def _start_warm_worker(*, publish_ready_status: bool = True) -> bool:
       _write_status("error", f"warm oracle worker exited during startup: {rc}")
       return False
     if WARM_WORKER_PATH.is_socket():
+      start_ticks = _proc_start_ticks(proc.pid)
+      try:
+        sock_ino = WARM_WORKER_PATH.stat().st_ino
+      except OSError:
+        sock_ino = None
+      if start_ticks is None or sock_ino is None:
+        time.sleep(0.02)
+        continue
       with atomic_write(str(WARM_WORKER_PID_PATH), "w", overwrite=True) as f:
-        f.write(f"{proc.pid}\n")
+        f.write(f"{proc.pid} {start_ticks} {sock_ino}\n")
       if publish_ready_status:
         _write_status("armed", "Automatic TSS3 oracle uploader is warm and waiting for native vehicle wake/start detection.")
       return True

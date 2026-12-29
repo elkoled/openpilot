@@ -9,7 +9,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <memory>
-#include <signal.h>
+#include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -154,8 +154,26 @@ private:
     if (stat(TSS3_WARM_WORKER_PATH, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
     std::ifstream pid_file(TSS3_WARM_WORKER_PID_PATH);
     pid_t pid = 0;
-    if (!(pid_file >> pid) || pid <= 1) return false;
-    return kill(pid, 0) == 0 || errno == EPERM;
+    uint64_t expected_start = 0;
+    uint64_t expected_ino = 0;
+    if (!(pid_file >> pid >> expected_start >> expected_ino) || pid <= 1 || expected_start == 0) return false;
+    if (expected_ino != static_cast<uint64_t>(st.st_ino)) return false;
+
+    std::ifstream stat_file("/proc/" + std::to_string(pid) + "/stat");
+    std::string stat_line;
+    if (!std::getline(stat_file, stat_line)) return false;
+    const size_t rparen = stat_line.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= stat_line.size()) return false;
+    std::istringstream iss(stat_line.substr(rparen + 2));
+    char state = 0;
+    if (!(iss >> state) || state == 'Z' || state == 'X' || state == 'x') return false;
+    uint64_t start_ticks = 0;
+    std::string token;
+    for (int i = 0; i < 18; ++i) {
+      if (!(iss >> token)) return false;
+    }
+    if (!(iss >> start_ticks)) return false;
+    return start_ticks == expected_start;
   }
 
   bool tss3_auto_enabled() {
