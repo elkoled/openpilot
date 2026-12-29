@@ -217,7 +217,12 @@ def run_direct_panda_uds_sweep(timeout_s: float = 5.0) -> dict:
       return [[CanData(addr, bytes(dat), src) for addr, dat, src in raw]] if raw else []
 
     def can_send(msgs: list[CanData]) -> None:
-      panda.can_send_many([(m.address, m.dat, m.src) for m in msgs], fd=False)
+      # Chunk large UDS discovery bursts with a generous SPI timeout so STM32H7 TX FIFOs never NACK
+      frames = [(m.address, m.dat, m.src) for m in msgs]
+      for i in range(0, len(frames), 8):
+        panda.can_send_many(frames[i:i + 8], fd=False, timeout=500)
+        if i + 8 < len(frames):
+          time.sleep(0.002)
 
     def set_obd(enabled: bool) -> bool:
       panda.set_safety_mode(CarParams.SafetyModel.elm327, 0 if enabled else 1)
@@ -360,7 +365,7 @@ def query_uds_sweep(can_recv, can_send, set_obd) -> dict:
           q = IsoTpParallelQuery(
             can_send, can_recv, bus, batch,
             [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.DEFAULT_DIAGNOSTIC_REQUEST, StdQueries.EXTENDED_DIAGNOSTIC_REQUEST, req],
-            [StdQueries.TESTER_PRESENT_RESPONSE, StdQueries.DEFAULT_DIAGNOSTIC_RESPONSE, StdQueries.EXTENDED_DIAGNOSTIC_RESPONSE, resp],
+            [StdQueries.TESTER_PRESENT_RESPONSE, b'\x50\x01', b'\x50\x03', resp],
             functional_addrs=[],
           )
           found = q.get_data(0.3)
