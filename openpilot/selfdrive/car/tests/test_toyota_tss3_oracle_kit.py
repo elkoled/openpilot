@@ -58,6 +58,7 @@ class TestToyotaTss3OracleKit(unittest.TestCase):
     # platform and new ports join automatically.
     fingerprints = tss3_fingerprints()
     self.assertIn(CAR.TOYOTA_CAMRY_TSS3, fingerprints)
+    self.assertIn(CAR.TOYOTA_TACOMA_TSS3, fingerprints)
     self.assertNotIn(CAR.TOYOTA_COROLLA_TSS2, fingerprints)
 
 
