@@ -29,7 +29,9 @@ VALID_ICE_GEARS = {16, 32, 64, 128}
 RADAR_BUS1_ADDRS = tuple(range(0x180, 0x186))
 ANGLE_FRESHNESS_NS = 100_000_000
 SIGNER_FRAG_GAP_NS = 20_000_000
+RELAY_SETTLE_NS = 1_000_000_000
 STRICT_DLC_BY_ADDR = {0x025: 32, 0x030: 32, 0x081: 32, 0x08A: 32}
+EPS_CAL_ID_RE = re.compile(r"^[A-Z0-9-]{8,16}$")
 
 KEY_TSS3_IDS: dict[int, tuple[int, int, str]] = {
   0x025: (0, 32, "STEER_ANGLE_SENSOR"),
@@ -80,25 +82,25 @@ def decode_tacoma_vin(vin: str) -> dict:
 
 def classify_eps_f181(payload: bytes) -> dict:
   """Classify Toyota EPS 22 F1 81 reply as single-CPU (\\x01) or dual-CPU (\\x02)."""
-  if len(payload) < 2:
+  if len(payload) < 17:
     return {"cpu_count": None, "architecture": "unknown", "calibration_ids": [], "raw_hex": payload.hex()}
 
   count = payload[0]
   body = payload[1:]
-  if len(body) >= 16 and len(body) % 16 == 0:
-    chunks = [body[i:i + 16] for i in range(0, len(body), 16)]
-  else:
-    chunks = [body]
-  cal_ids = [c.rstrip(b"\x00 ").decode("ascii", errors="replace").strip() for c in chunks]
-  cal_ids = [c for c in cal_ids if c]
+  if count not in (1, 2) or len(body) != count * 16:
+    return {"cpu_count": count, "architecture": "unknown", "calibration_ids": [], "raw_hex": payload.hex()}
 
-  if count == 1 and len(cal_ids) == 1:
-    arch = "single_cpu"
-  elif count == 2 and len(cal_ids) == 2:
-    arch = "dual_cpu"
-  else:
-    arch = "unknown"
+  cal_ids: list[str] = []
+  for i in range(0, len(body), 16):
+    chunk = body[i:i + 16].rstrip(b"\x00 ")
+    if not chunk or any(b < 0x20 or b > 0x7E for b in chunk):
+      return {"cpu_count": count, "architecture": "unknown", "calibration_ids": [], "raw_hex": payload.hex()}
+    text = chunk.decode("ascii")
+    if not EPS_CAL_ID_RE.match(text):
+      return {"cpu_count": count, "architecture": "unknown", "calibration_ids": [], "raw_hex": payload.hex()}
+    cal_ids.append(text)
 
+  arch = "single_cpu" if count == 1 else "dual_cpu"
   return {
     "cpu_count": count,
     "architecture": arch,
@@ -109,13 +111,17 @@ def classify_eps_f181(payload: bytes) -> dict:
 
 def _extract_eps_architecture(car_fw: list[dict] | None, manifest: dict | None) -> dict:
   for fw in car_fw or []:
-    if str(fw.get("ecu", "")).lower() == "eps" and fw.get("fw_hex"):
-      try:
-        res = classify_eps_f181(bytes.fromhex(fw["fw_hex"]))
-        if res["architecture"] != "unknown":
-          return {**res, "source": "carParams.carFw"}
-      except ValueError:
-        pass
+    if str(fw.get("ecu", "")).lower() != "eps" or not fw.get("fw_hex"):
+      continue
+    reqs = [str(r).lower() for r in (fw.get("request") or [])]
+    if reqs and not any(r.endswith("22f181") for r in reqs):
+      continue
+    try:
+      res = classify_eps_f181(bytes.fromhex(fw["fw_hex"]))
+      if res["architecture"] != "unknown":
+        return {**res, "source": "carParams.carFw"}
+    except ValueError:
+      pass
   for key, rec in (manifest or {}).get("uds", {}).get("ecus", {}).items():
     if not isinstance(rec, dict):
       continue
@@ -124,10 +130,18 @@ def _extract_eps_architecture(car_fw: list[dict] | None, manifest: dict | None) 
       if f181.get("hex"):
         try:
           res = classify_eps_f181(bytes.fromhex(f181["hex"]))
-          return {**res, "source": f"manifest:{key}"}
+          if res["architecture"] != "unknown":
+            return {**res, "source": f"manifest:{key}"}
         except ValueError:
           pass
   return {"cpu_count": None, "architecture": "unknown", "calibration_ids": [], "source": "none"}
+
+
+def _in_relay_intervals(ts: int, intervals: list[tuple[int, int | None]], settle_ns: int) -> bool:
+  for start_ns, end_ns in intervals:
+    if ts >= start_ns + settle_ns and (end_ns is None or ts < end_ns):
+      return True
+  return False
 
 
 def analyze_can_frames(
@@ -136,8 +150,16 @@ def analyze_can_frames(
   car_fw: list[dict] | None = None,
   relay_open_ts_ns: int | None = None,
   manifest: dict | None = None,
+  relay_open_intervals: list[tuple[int, int | None]] | None = None,
+  relay_settle_ns: int = 0,
+  relay_malfunction_seen: bool = False,
 ) -> dict:
   """Analyze (log_mono_time_ns, bus, addr, data) frames and return a fail-closed readiness report."""
+  intervals = list(relay_open_intervals or [])
+  if not intervals and relay_open_ts_ns is not None:
+    intervals = [(relay_open_ts_ns, None)]
+  relay_open_verified = len(intervals) > 0
+
   counts: dict[tuple[int, int], int] = defaultdict(int)
   post_counts: dict[tuple[int, int], int] = defaultdict(int)
   lens: dict[tuple[int, int], set[int]] = defaultdict(set)
@@ -187,7 +209,7 @@ def analyze_can_frames(
       max_t = ts
     counts[(bus, addr)] += 1
     lens[(bus, addr)].add(len(data))
-    if relay_open_ts_ns is not None and ts >= relay_open_ts_ns:
+    if relay_open_verified and _in_relay_intervals(ts, intervals, relay_settle_ns):
       post_counts[(bus, addr)] += 1
       post_lens[(bus, addr)].add(len(data))
     if bus in (0, 2, 128):
@@ -200,7 +222,7 @@ def analyze_can_frames(
 
   for ts in sorted(by_ts):
     ts_frames = by_ts[ts]
-    is_post_relay = relay_open_ts_ns is None or ts >= relay_open_ts_ns
+    is_post_relay = not relay_open_verified or _in_relay_intervals(ts, intervals, relay_settle_ns)
     if not is_post_relay:
       continue
 
@@ -301,7 +323,6 @@ def analyze_can_frames(
         obs.append({"bus": bus, "lens": sorted(lens[(bus, addr)]), "hz": round(counts[(bus, addr)] / duration_s, 1)})
     key_summary[f"{hex(addr)} {name}"] = {"expected_bus": exp_bus, "expected_len": exp_len, "observed": obs}
 
-  relay_open_verified = relay_open_ts_ns is not None
   eff_counts = post_counts if relay_open_verified else counts
   eff_lens = post_lens if relay_open_verified else lens
 
@@ -318,7 +339,8 @@ def analyze_can_frames(
 
   checks = {
     "relay_open_verified": relay_open_verified,
-    "relay_isolated_08a_on_bus2_only": relay_open_verified and post_bus2_08a and not post_bus0_08a,
+    "no_relay_malfunction": not relay_malfunction_seen,
+    "relay_isolated_08a_on_bus2_only": relay_open_verified and not relay_malfunction_seen and post_bus2_08a and not post_bus0_08a,
     "eps_status_030_32b_on_bus0": 32 in eff_lens[(0, 0x030)] and eps_valid_angle_frames > 0,
     "steer_angle_025_32b_on_bus0": 32 in eff_lens[(0, 0x025)] and sas_decoded_frames > 0,
     "wheel_speeds_0aa_on_bus0": 8 in eff_lens[(0, 0x0AA)],
@@ -339,7 +361,8 @@ def analyze_can_frames(
     "vin": decode_tacoma_vin(car_vin),
     "eps_architecture": _extract_eps_architecture(car_fw, manifest),
     "duration_s": round(duration_s, 2),
-    "relay_open_ts_ns": relay_open_ts_ns,
+    "relay_open_ts_ns": intervals[0][0] if intervals else None,
+    "relay_open_intervals": intervals,
     "ecu_fw_count": len(car_fw or []),
     "ecu_fw": car_fw or [],
     "manifest": manifest,
@@ -385,14 +408,18 @@ def analyze_can_frames(
   }
 
 
-def load_route_or_log(path_or_route: str) -> tuple[list[tuple[int, int, int, bytes]], str, list[dict], int | None, dict | None]:
+def load_route_or_log(
+  path_or_route: str,
+) -> tuple[list[tuple[int, int, int, bytes]], str, list[dict], list[tuple[int, int | None]], dict | None, bool]:
   from openpilot.tools.lib.logreader import LogReader
 
   lr = LogReader(path_or_route)
   frames: list[tuple[int, int, int, bytes]] = []
   car_vin = ""
   car_fw: list[dict] = []
-  relay_open_ts_ns: int | None = None
+  relay_intervals: list[tuple[int, int | None]] = []
+  open_start_ns: int | None = None
+  relay_malfunction_seen = False
   manifest: dict | None = None
 
   # Load companion .manifest.json when analyzing a wizard .can.zst capture
@@ -422,14 +449,19 @@ def load_route_or_log(path_or_route: str) -> tuple[list[tuple[int, int, int, byt
           "bus": fw.bus,
           "fw_repr": repr(fw.fwVersion),
           "fw_hex": bytes(fw.fwVersion).hex(),
+          "request": [bytes(r).hex() for r in fw.request],
         }
         for fw in cp.carFw
       ]
-    elif which == "pandaStates" and relay_open_ts_ns is None:
-      for ps in msg.pandaStates:
-        if str(ps.safetyModel) == "toyota":
-          relay_open_ts_ns = msg.logMonoTime
-          break
+    elif which == "pandaStates":
+      is_toyota = any(str(ps.safetyModel) == "toyota" for ps in msg.pandaStates)
+      if any("relayMalfunction" in str(ps.faults) for ps in msg.pandaStates):
+        relay_malfunction_seen = True
+      if is_toyota and open_start_ns is None:
+        open_start_ns = msg.logMonoTime
+      elif not is_toyota and open_start_ns is not None:
+        relay_intervals.append((open_start_ns, msg.logMonoTime))
+        open_start_ns = None
     elif which == "can":
       for c in msg.can:
         frames.append((msg.logMonoTime, c.src, c.address, bytes(c.dat)))
@@ -438,7 +470,10 @@ def load_route_or_log(path_or_route: str) -> tuple[list[tuple[int, int, int, byt
         if c.address == 0x777:
           frames.append((msg.logMonoTime, 128, c.address, bytes(c.dat)))
 
-  return frames, car_vin, car_fw, relay_open_ts_ns, manifest
+  if open_start_ns is not None:
+    relay_intervals.append((open_start_ns, None))
+
+  return frames, car_vin, car_fw, relay_intervals, manifest, relay_malfunction_seen
 
 
 def main() -> None:
@@ -447,8 +482,16 @@ def main() -> None:
   parser.add_argument("--json-out", type=Path, help="Optional JSON output path")
   args = parser.parse_args()
 
-  frames, car_vin, car_fw, relay_open_ts_ns, manifest = load_route_or_log(args.route)
-  report = analyze_can_frames(frames, car_vin=car_vin, car_fw=car_fw, relay_open_ts_ns=relay_open_ts_ns, manifest=manifest)
+  frames, car_vin, car_fw, relay_intervals, manifest, relay_malfunction = load_route_or_log(args.route)
+  report = analyze_can_frames(
+    frames,
+    car_vin=car_vin,
+    car_fw=car_fw,
+    relay_open_intervals=relay_intervals,
+    relay_settle_ns=RELAY_SETTLE_NS,
+    relay_malfunction_seen=relay_malfunction,
+    manifest=manifest,
+  )
 
   if args.json_out:
     args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")

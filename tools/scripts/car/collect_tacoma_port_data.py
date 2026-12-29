@@ -136,14 +136,16 @@ class BoundedObdMux:
     return False
 
 
-def wait_for_elm327(params: Params, timeout_s: float = 5.0) -> tuple[bool, str, bool]:
-  # Reset FirmwareQueryDone and verify pandad actually enters elm327 safety model
-  params.remove("FirmwareQueryDone")
-  params.put_bool("IsOffroad", True)
-  time.sleep(0.25)
-  params.put_bool("IsOffroad", False)
-
+def wait_for_elm327(params: Params, timeout_s: float = 8.0) -> tuple[bool, str, bool]:
+  # Request an onroad cycle (with card stopped) so pandad resets safety_configured_ and enters elm327
   ps_sock = messaging.sub_sock("pandaStates", timeout=200)
+  msg = messaging.recv_one(ps_sock)
+  if msg is not None and len(msg.pandaStates) > 0 and str(msg.pandaStates[0].safetyModel) == "elm327":
+    return True, "elm327", int(msg.pandaStates[0].safetyParam) == 0
+
+  params.remove("FirmwareQueryDone")
+  params.put_bool("OnroadCycleRequested", True)
+
   last_model = "none"
   t0 = time.monotonic()
   while time.monotonic() - t0 < timeout_s:
@@ -172,6 +174,23 @@ def prompt_manifest() -> dict[str, str]:
   for key, label in fields:
     manifest[key] = input(f"{label}: ").strip()
   return manifest
+
+
+def partition_query_batches(addrs: list[tuple[int, int | None]]) -> list[list[tuple[int, int | None]]]:
+  """Batch non-subaddressed ECUs in parallel and query sub-addressed ECUs (0x750) sequentially."""
+  parallel = [a for a in addrs if a[1] is None]
+  sequential = [[a] for a in addrs if a[1] is not None]
+  return ([parallel] if parallel else []) + sequential
+
+
+def _tx_addr_from_discovered_rx(rx_addr: int) -> int | None:
+  if rx_addr < 0x800 and rx_addr - 8 not in FUNCTIONAL_ADDRS:
+    return rx_addr - 8
+  # Standard ISO-TP 29-bit physical response: 0x18DAF1xx -> request 0x18DAxxF1
+  if (rx_addr & 0xFFFF0000) == 0x18DA0000 and ((rx_addr >> 8) & 0xFF) == 0xF1:
+    ecu_id = rx_addr & 0xFF
+    return 0x18DA00F1 | (ecu_id << 8)
+  return None
 
 
 def query_uds_sweep(can_recv, can_send, set_obd) -> dict:
@@ -215,53 +234,55 @@ def query_uds_sweep(can_recv, can_send, set_obd) -> dict:
       if (bus, obd) in ((0, False), (1, True)):
         for rx_addr, _, _ in get_all_ecu_addrs(can_recv, can_send, bus, timeout=0.5):
           results["discovered_ecus"].append({"rx_addr": hex(rx_addr), "bus": bus, "obd_mux": obd})
-          if rx_addr < 0x800 and rx_addr - 8 not in FUNCTIONAL_ADDRS:
-            cand = (rx_addr - 8, None)
-            if cand not in bus_addrs:
-              bus_addrs.append(cand)
+          tx_addr = _tx_addr_from_discovered_rx(rx_addr)
+          if tx_addr is not None and (tx_addr, None) not in bus_addrs:
+            bus_addrs.append((tx_addr, None))
 
+      addr_batches = partition_query_batches(bus_addrs)
       for did_name, (req, resp) in UDS_DIDS.items():
-        q = IsoTpParallelQuery(
-          can_send, can_recv, bus, bus_addrs,
-          [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.DEFAULT_DIAGNOSTIC_REQUEST, StdQueries.EXTENDED_DIAGNOSTIC_REQUEST, req],
-          [StdQueries.TESTER_PRESENT_RESPONSE, StdQueries.DEFAULT_DIAGNOSTIC_RESPONSE, StdQueries.EXTENDED_DIAGNOSTIC_RESPONSE, resp],
+        for batch in addr_batches:
+          q = IsoTpParallelQuery(
+            can_send, can_recv, bus, batch,
+            [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.DEFAULT_DIAGNOSTIC_REQUEST, StdQueries.EXTENDED_DIAGNOSTIC_REQUEST, req],
+            [StdQueries.TESTER_PRESENT_RESPONSE, StdQueries.DEFAULT_DIAGNOSTIC_RESPONSE, StdQueries.EXTENDED_DIAGNOSTIC_RESPONSE, resp],
+            functional_addrs=[],
+          )
+          found = q.get_data(0.3)
+          for addr_tuple, payload in found.items():
+            ecu_name = name_for_addr.get(addr_tuple, f"{hex(addr_tuple[0])}_{addr_tuple[1]}")
+            rec_key = f"{ecu_name}_bus{bus}_obd{int(obd)}"
+            entry = results["ecus"].setdefault(rec_key, {
+              "ecu": ecu_name,
+              "addr": hex(addr_tuple[0]),
+              "subaddr": addr_tuple[1],
+              "bus": bus,
+              "obd_mux": obd,
+              "dids": {},
+            })
+            entry["dids"][did_name] = {
+              "hex": payload.hex(),
+              "ascii": payload.decode("ascii", errors="replace"),
+            }
+            if ecu_name in ("eps_p5", "eps_p6_29bit") and did_name == "F181_app_sw":
+              results["eps_cpu_summary"][rec_key] = classify_eps_f181(payload)
+
+      for batch in addr_batches:
+        q_dtc = IsoTpParallelQuery(
+          can_send, can_recv, bus, batch,
+          [EXT_DIAG_REQUEST, READ_DTC_REQUEST],
+          [EXT_DIAG_RESPONSE, READ_DTC_RESPONSE],
           functional_addrs=[],
         )
-        found = q.get_data(0.3)
-        for addr_tuple, payload in found.items():
+        for addr_tuple, payload in q_dtc.get_data(0.4).items():
           ecu_name = name_for_addr.get(addr_tuple, f"{hex(addr_tuple[0])}_{addr_tuple[1]}")
-          rec_key = f"{ecu_name}_bus{bus}_obd{int(obd)}"
-          entry = results["ecus"].setdefault(rec_key, {
-            "ecu": ecu_name,
-            "addr": hex(addr_tuple[0]),
-            "subaddr": addr_tuple[1],
-            "bus": bus,
-            "obd_mux": obd,
-            "dids": {},
-          })
-          entry["dids"][did_name] = {
-            "hex": payload.hex(),
-            "ascii": payload.decode("ascii", errors="replace"),
-          }
-          if ecu_name in ("eps_p5", "eps_p6_29bit") and did_name == "F181_app_sw":
-            results["eps_cpu_summary"][rec_key] = classify_eps_f181(payload)
-
-      q_dtc = IsoTpParallelQuery(
-        can_send, can_recv, bus, bus_addrs,
-        [EXT_DIAG_REQUEST, READ_DTC_REQUEST],
-        [EXT_DIAG_RESPONSE, READ_DTC_RESPONSE],
-        functional_addrs=[],
-      )
-      for addr_tuple, payload in q_dtc.get_data(0.4).items():
-        ecu_name = name_for_addr.get(addr_tuple, f"{hex(addr_tuple[0])}_{addr_tuple[1]}")
-        dtcs = []
-        if len(payload) >= 1:
-          body = payload[1:]
-          for i in range(0, len(body) - 3, 4):
-            code = get_dtc_num_as_str(body[i:i + 3])
-            status = get_dtc_status_names(body[i + 3])
-            dtcs.append({"code": code, "status": status})
-        results["dtcs"][f"{ecu_name}_bus{bus}_obd{int(obd)}"] = dtcs
+          dtcs = []
+          if len(payload) >= 1:
+            body = payload[1:]
+            for i in range(0, len(body) - 3, 4):
+              code = get_dtc_num_as_str(body[i:i + 3])
+              status = get_dtc_status_names(body[i + 3])
+              dtcs.append({"code": code, "status": status})
+          results["dtcs"][f"{ecu_name}_bus{bus}_obd{int(obd)}"] = dtcs
   finally:
     set_obd(False)
   return results
@@ -386,7 +407,7 @@ def main() -> None:
     if not ok:
       raise SystemExit(
         f"pandad is in safetyModel={model!r}, expected 'elm327'. " +
-        "Keep ignition on (deviceState.started=True) with card stopped, or run standalone pandad with STARTED=1."
+        "Run manager with BLOCK=card and ignition on so hardwared publishes deviceState.started=True."
       )
     print("Running 11-bit P5 + 29-bit P6 UDS sweep...")
     can_sock = messaging.sub_sock("can", timeout=50)
