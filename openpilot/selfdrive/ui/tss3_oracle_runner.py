@@ -27,7 +27,7 @@ STAGE_LABELS = {
 
 
 def tool_available(tool_path: Path = TOOL_PATH) -> bool:
-  return tool_path.is_file() and os.access(tool_path, os.X_OK)
+  return oracle_kit_compatibility(tool_path)[0]
 
 
 def request_cooperative_cancel(run_dir: Path) -> None:

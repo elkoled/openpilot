@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui.tss3_oracle_runner import STAGE_LABELS, Tss3OracleRunner
 from openpilot.selfdrive.ui.ui_state import device
@@ -58,9 +58,10 @@ class Tss3OracleBringupDialog(Widget):
     lines = wrap_text(font, text, size, width)
     if len(lines) > max_lines:
       lines = lines[:max_lines]
-      lines[-1] = lines[-1].rstrip(".") + "…"
-    rl.draw_text_ex(font, "\n".join(lines), rl.Vector2(x, y), size, 0, color)
-    return len(lines) * size
+      lines[-1] = lines[-1].rstrip(".") + "..."
+    joined = "\n".join(lines)
+    rl.draw_text_ex(font, joined, rl.Vector2(x, y), size, 0, color)
+    return measure_text_cached(font, joined, size).y
 
   def _render(self, rect: rl.Rectangle):
     rl.draw_rectangle_rec(rect, BACKGROUND)

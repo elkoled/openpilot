@@ -92,17 +92,18 @@ class DeveloperLayout(Widget):
       callback=self._on_alpha_long_enabled,
       enabled=lambda: not ui_state.engaged,
     )
+    self._oracle_kit_ready = tool_available()
     self._tss3_oracle_auto_toggle = toggle_item(
       lambda: tr("Auto-arm TSS3 Oracle"),
       description=lambda: tr(DESCRIPTIONS["tss3_oracle_auto"]),
       initial_state=self._params.get_bool("Tss3OracleAutoArm"),
       callback=self._on_tss3_oracle_auto_arm,
-      enabled=lambda: ui_state.is_offroad() and not ui_state.engaged and tool_available(),
+      enabled=lambda: ui_state.is_offroad() and not ui_state.engaged and self._oracle_kit_ready,
     )
 
     self._tss3_oracle_button = button_item(
       lambda: tr("TSS3 Oracle Bringup"),
-      lambda: tr("ARM") if tool_available() else tr("KIT MISSING"),
+      lambda: tr("ARM") if self._oracle_kit_ready else tr("KIT MISSING"),
       description=lambda: tr(DESCRIPTIONS["tss3_oracle_manual"]),
       callback=self._on_tss3_oracle_bringup,
       enabled=lambda: ui_state.is_offroad() and not ui_state.engaged,
@@ -165,6 +166,7 @@ class DeveloperLayout(Widget):
       self._long_maneuver_toggle.action_item.set_enabled(False)
       self._lat_maneuver_toggle.action_item.set_enabled(False)
       self._alpha_long_toggle.set_visible(False)
+    self._oracle_kit_ready = tool_available()
     tss3 = ui_state.CP is not None and ui_state.CP.carFingerprint in tss3_fingerprints()
     oracle_visible = not self._is_release and tss3
     self._tss3_oracle_auto_toggle.set_visible(oracle_visible)

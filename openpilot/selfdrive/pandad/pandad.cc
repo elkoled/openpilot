@@ -65,7 +65,7 @@ public:
       }
     }
 
-    if ((now - last_state_check_ns_) >= TSS3_STATE_POLL_NS || !ignition_initialized_) {
+    if ((enabled_ || active()) && ((now - last_state_check_ns_) >= TSS3_STATE_POLL_NS || !ignition_initialized_)) {
       last_state_check_ns_ = now;
       auto health = panda->get_state();
       if (health) {
@@ -686,7 +686,8 @@ bool pandad_run(Panda *panda) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
       process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started, tss3_startup_catcher.active());
-      if (!tss3_startup_catcher.active()) panda_safety.configureSafetyMode(is_onroad);
+      // Always allow offroad reset so safety_configured_ cannot stay stale across ignition cycles
+      if (!is_onroad || !tss3_startup_catcher.active()) panda_safety.configureSafetyMode(is_onroad);
     }
 
     // Send out peripheralState at 2Hz

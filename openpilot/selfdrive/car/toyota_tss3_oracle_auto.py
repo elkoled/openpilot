@@ -125,12 +125,7 @@ def _start_warm_worker(*, publish_ready_status: bool = True) -> bool:
 
 def _signal_handler(signum, _frame) -> None:
   global _exit_requested
-  cloudlog.info(f"tss3oracled caught signal {signum}")
   _exit_requested = True
-  _terminate_child()
-  _stop_warm_worker()
-  if _listener is not None:
-    _listener.close()
 
 
 def _claim_native_catch(path: Path = NATIVE_CATCH_PATH) -> tuple[Path, dict[str, Any]] | None:
@@ -318,13 +313,15 @@ def main() -> None:
   listener.settimeout(0.25)
 
   try:
-    if not _start_warm_worker():
-      return
     while not _exit_requested:
       if not _warm_worker_ready():
-        cloudlog.warning("tss3oracled warm uploader disappeared while armed; restarting it")
         if not _start_warm_worker():
-          break
+          # Stay alive while kit is missing/invalid so manager does not crash-loop into processNotRunning
+          for _ in range(20):
+            if _exit_requested:
+              break
+            time.sleep(0.25)
+          continue
 
       claimed = _claim_native_catch()
       if claimed is None:
@@ -347,8 +344,8 @@ def main() -> None:
       finally:
         claimed_path.unlink(missing_ok=True)
       # Re-arming must not immediately erase the previous run's result.
-      if not _exit_requested and not _start_warm_worker(publish_ready_status=False):
-        break
+      if not _exit_requested:
+        _start_warm_worker(publish_ready_status=False)
   finally:
     _terminate_child()
     _stop_warm_worker()

@@ -132,9 +132,11 @@ class DeveloperLayoutMici(NavScroller):
       ("ShowDebugInfo", self._debug_mode_toggle),
       ("NavigationEnabled", self._navigation_toggle),
     )
+    self._oracle_kit_ready = tool_available()
     onroad_blocked_toggles = (self._adb_toggle, self._joystick_toggle, self._tss3_oracle_auto_toggle)
     release_blocked_toggles = (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle,
-                               self._alpha_long_toggle, self._navigation_toggle, self._tss3_oracle_auto_toggle)
+                               self._alpha_long_toggle, self._navigation_toggle, self._tss3_oracle_auto_toggle,
+                               self._tss3_oracle_button)
     engaged_blocked_toggles = (self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle)
 
     # Hide non-release toggles on release builds
@@ -184,15 +186,16 @@ class DeveloperLayoutMici(NavScroller):
       self._lat_maneuver_toggle.set_enabled(False)
       self._alpha_long_toggle.set_visible(False)
 
+    self._oracle_kit_ready = tool_available()
     tss3 = ui_state.CP is not None and ui_state.CP.carFingerprint in tss3_fingerprints()
     oracle_visible = not ui_state.is_release and tss3
     self._tss3_oracle_auto_toggle.set_visible(oracle_visible)
     self._tss3_oracle_auto_toggle.set_enabled(
-      lambda: ui_state.is_offroad() and not ui_state.engaged and tool_available()
+      lambda: ui_state.is_offroad() and not ui_state.engaged and self._oracle_kit_ready
     )
     self._tss3_oracle_button.set_visible(oracle_visible)
     self._tss3_oracle_button.set_enabled(lambda: ui_state.is_offroad() and not ui_state.engaged)
-    self._tss3_oracle_button.set_value("ARM" if tool_available() else "KIT MISSING")
+    self._tss3_oracle_button.set_value("ARM" if self._oracle_kit_ready else "KIT MISSING")
 
     # Refresh toggles from params to mirror external changes
     for key, item in self._refresh_toggles:
