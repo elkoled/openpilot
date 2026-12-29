@@ -386,8 +386,12 @@ def direct_panda_lease(timeout_s: float = 5.0, offroad_wait_s: float = 6.0):
     finally:
       try:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-      finally:
+      except OSError as exc:
+        cleanup_errors.append(f"lock unlock: {type(exc).__name__}: {exc}")
+      try:
         os.close(lock_fd)
+      except OSError as exc:
+        cleanup_errors.append(f"lock close: {type(exc).__name__}: {exc}")
     if cleanup_errors:
       detail = ", ".join(cleanup_errors)
       if primary_exc is None:
