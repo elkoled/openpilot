@@ -116,11 +116,11 @@ class BoundedObdMux:
   def __init__(self, params: Params, initial_enabled: bool, timeout_s: float = 3.0):
     self.params = params
     self.timeout_s = timeout_s
-    self.current = initial_enabled
+    self.current: bool | None = initial_enabled
     self.ps_sock = messaging.sub_sock("pandaStates", timeout=100)
 
   def set(self, enabled: bool) -> bool:
-    if self.current == enabled:
+    if self.current is enabled:
       return True
     expected_param = 0 if enabled else 1
     self.params.put_bool("ObdMultiplexingChanged", False)
@@ -133,6 +133,7 @@ class BoundedObdMux:
         if str(ps.safetyModel) == "elm327" and int(ps.safetyParam) == expected_param:
           self.current = enabled
           return True
+    self.current = None
     return False
 
 
@@ -184,12 +185,9 @@ def partition_query_batches(addrs: list[tuple[int, int | None]]) -> list[list[tu
 
 
 def _tx_addr_from_discovered_rx(rx_addr: int) -> int | None:
+  # get_all_ecu_addrs discovers 11-bit ECUs (29-bit P6 targets are queried explicitly via TACOMA_ECUS)
   if rx_addr < 0x800 and rx_addr - 8 not in FUNCTIONAL_ADDRS:
     return rx_addr - 8
-  # Standard ISO-TP 29-bit physical response: 0x18DAF1xx -> request 0x18DAxxF1
-  if (rx_addr & 0xFFFF0000) == 0x18DA0000 and ((rx_addr >> 8) & 0xFF) == 0xF1:
-    ecu_id = rx_addr & 0xFF
-    return 0x18DA00F1 | (ecu_id << 8)
   return None
 
 

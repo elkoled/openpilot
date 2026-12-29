@@ -204,12 +204,12 @@ class TestTacomaTools(unittest.TestCase):
     self.assertEqual(r_manifest["eps_architecture"]["architecture"], "dual_cpu")
     self.assertEqual(r_manifest["eps_architecture"]["source"], "manifest:eps_p5_bus1_obd1")
 
-  def test_collector_subaddr_batching_and_29bit_discovery(self):
+  def test_collector_subaddr_batching_and_discovery(self):
     batches = partition_query_batches([(0x7A1, None), (0x750, 0x6D), (0x7B0, None), (0x750, 0x0F)])
     self.assertEqual(batches[0], [(0x7A1, None), (0x7B0, None)])
     self.assertEqual(batches[1:], [[(0x750, 0x6D)], [(0x750, 0x0F)]])
     self.assertEqual(_tx_addr_from_discovered_rx(0x7A9), 0x7A1)
-    self.assertEqual(_tx_addr_from_discovered_rx(0x18DAF113), 0x18DA13F1)
+    self.assertIsNone(_tx_addr_from_discovered_rx(0x18DAF113))
 
 
 if __name__ == "__main__":
