@@ -11,8 +11,9 @@ from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.wrap_text import wrap_text
-from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.widgets import DialogResult, Widget
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
+from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
 
 BACKGROUND = rl.Color(20, 20, 20, 255)
 PANEL = rl.Color(34, 34, 34, 255)
@@ -29,8 +30,12 @@ class TacomaPortDialog(Widget):
     super().__init__()
     self._runner = runner or get_tacoma_port_runner()
     self._status = self._runner.snapshot()
+    self._scan_reason = ""
 
     self._uds_btn = self._child(Button("SCAN ECUs + EPS CPU", click_callback=self._on_uds, font_size=36, button_style=ButtonStyle.PRIMARY, border_radius=24))
+    self._codeflash_btn = self._child(
+      Button("DUMP EPS CODEFLASH", click_callback=self._on_codeflash, font_size=36, button_style=ButtonStyle.DANGER, border_radius=24)
+    )
     self._can_btn = self._child(Button("CAPTURE CAN (10s)", click_callback=self._on_can, font_size=36, button_style=ButtonStyle.NORMAL, border_radius=24))
     self._wizard_btn = self._child(Button("GUIDED CAPTURE", click_callback=self._on_wizard, font_size=36, button_style=ButtonStyle.NORMAL, border_radius=24))
     self._analyze_btn = self._child(Button("ANALYZE LATEST", click_callback=self._on_analyze, font_size=36, button_style=ButtonStyle.NORMAL, border_radius=24))
@@ -44,7 +49,7 @@ class TacomaPortDialog(Widget):
 
   def show_event(self):
     super().show_event()
-    device.set_override_interactive_timeout(300)
+    device.set_override_interactive_timeout(1500)
 
   def hide_event(self):
     # Keep active guided capture or background scan alive when closing the dialog
@@ -56,6 +61,20 @@ class TacomaPortDialog(Widget):
 
   def _on_uds(self):
     self._runner.start_uds_scan(can_scan_fn=self._can_scan_uds, engaged_fn=lambda: bool(ui_state.engaged))
+
+  def _on_codeflash(self):
+    text = (
+      "<p><b>Dump EPS CodeFlash on your own bench setup?</b></p>" +
+      "<p>Requires Park, standstill, Not Ready to Drive, and disengaged. " +
+      "Enters the EPS bootloader and uploads the 4 KiB collector payload. " +
+      "Cycle ignition afterward if stock EPS does not resume.</p>"
+    )
+    dialog = ConfirmDialog(text, "Dump CodeFlash", rich=True, callback=self._on_codeflash_confirmed)
+    gui_app.push_widget(dialog)
+
+  def _on_codeflash_confirmed(self, result: DialogResult):
+    if result == DialogResult.CONFIRM:
+      self._runner.start_eps_codeflash_dump(can_scan_fn=self._can_scan_uds, engaged_fn=lambda: bool(ui_state.engaged))
 
   def _on_can(self):
     self._runner.start_can_capture(10.0)
@@ -73,9 +92,11 @@ class TacomaPortDialog(Widget):
     self._status = self._runner.snapshot()
     busy = self._status["busy"]
     wiz = self._status["wizard_running"]
-    can_scan, _ = self._can_scan_uds()
+    can_scan, scan_reason = self._can_scan_uds()
+    self._scan_reason = "" if can_scan else scan_reason
 
     self._uds_btn.set_enabled(not busy and not wiz and can_scan)
+    self._codeflash_btn.set_enabled(not busy and not wiz and can_scan)
     self._can_btn.set_enabled(not busy and not wiz)
     self._wizard_btn.set_enabled(not busy)
     self._wizard_btn.set_text("END STEP" if wiz and self._status["wizard_step_active"] else ("START STEP" if wiz else "GUIDED CAPTURE"))
@@ -105,6 +126,10 @@ class TacomaPortDialog(Widget):
     y = rect.y + 48
 
     rl.draw_text_ex(title_font, "Tacoma Port Capture", rl.Vector2(rect.x + margin, y), 56, 0, rl.WHITE)
+    if self._scan_reason:
+      reason_text = f"UDS/Dump locked: {self._scan_reason}"
+      reason_size = measure_text_cached(body_font, reason_text, 30)
+      rl.draw_text_ex(body_font, reason_text, rl.Vector2(rect.x + margin + w - reason_size.x, y + 18), 30, 0, MUTED)
     y += 74
 
     panel_h = 260
@@ -124,8 +149,13 @@ class TacomaPortDialog(Widget):
     self._can_btn.render(rl.Rectangle(rect.x + margin + col_w + gap, y, col_w, btn_h))
     y += btn_h + gap
 
-    self._wizard_btn.render(rl.Rectangle(rect.x + margin, y, col_w, btn_h))
-    self._analyze_btn.render(rl.Rectangle(rect.x + margin + col_w + gap, y, col_w, btn_h))
+    self._codeflash_btn.render(rl.Rectangle(rect.x + margin, y, col_w, btn_h))
+    self._wizard_btn.render(rl.Rectangle(rect.x + margin + col_w + gap, y, col_w, btn_h))
+    y += btn_h + gap
+
+    self._analyze_btn.render(rl.Rectangle(rect.x + margin, y, col_w, btn_h))
+    if not status["wizard_running"]:
+      self._close_btn.render(rl.Rectangle(rect.x + margin + col_w + gap, y, col_w, btn_h))
     y += btn_h + gap
 
     if status["wizard_running"]:
@@ -133,5 +163,3 @@ class TacomaPortDialog(Widget):
       self._skip_btn.render(rl.Rectangle(rect.x + margin, y, tri_w, btn_h))
       self._finish_btn.render(rl.Rectangle(rect.x + margin + tri_w + gap, y, tri_w, btn_h))
       self._close_btn.render(rl.Rectangle(rect.x + margin + 2 * (tri_w + gap), y, tri_w, btn_h))
-    else:
-      self._close_btn.render(rl.Rectangle(rect.x + margin + col_w / 2, y, col_w, btn_h))

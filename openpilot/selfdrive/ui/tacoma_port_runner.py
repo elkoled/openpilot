@@ -21,6 +21,7 @@ from tools.scripts.car.collect_tacoma_port_data import (
   capture_can_census,
   run_direct_panda_uds_sweep,
 )
+from tools.scripts.car.tacoma_eps_codeflash import find_latest_eps_target, run_eps_codeflash_dump
 
 DEFAULT_PORT_DIR = Path("/data/tacoma_port")
 DEFAULT_REALDATA_DIR = Path("/data/media/0/realdata")
@@ -100,6 +101,20 @@ def _format_uds_summary(uds: dict[str, Any]) -> str:
   ecus = len(uds.get("ecus", {}))
   dtc_count = sum(len(v) for v in uds.get("dtcs", {}).values() if isinstance(v, list))
   return f"{vin_line}\n{eps_line}\nECUs: {ecus} | DTCs: {dtc_count}"
+
+
+def _format_codeflash_summary(result: dict[str, Any]) -> str:
+  status = result.get("status", "failed").upper()
+  coverage = float(result.get("coverage_percent", 0.0))
+  words = f"{result.get('unique_words', 0)}/{result.get('expected_words', 0)} words"
+  conflicts = int(result.get("conflicts", 0))
+  conflict_suffix = f", {conflicts} conflicts" if conflicts else ""
+  output = result.get("dump_path") or result.get("run_path") or ""
+  output_name = Path(output).name if output else ""
+  summary_line = f"{status}: {coverage:.1f}% ({words}{conflict_suffix})"
+  if result.get("stock_application_responding") is True:
+    return f"{summary_line}\nStock EPS app: responding\n{output_name}" if output_name else f"{summary_line}\nStock EPS app: responding"
+  return f"Cycle ignition to restore EPS\n{summary_line}\n{output_name}" if output_name else f"Cycle ignition to restore EPS\n{summary_line}"
 
 
 def _format_census_summary(census: dict[str, Any]) -> str:
@@ -219,6 +234,20 @@ class TacomaPortRunner:
         snap["detail"] = wst["error"]
     return snap
 
+  def _reject_if_idle(self, action: str, title: str, detail: str) -> None:
+    with self._lock:
+      if self._status["busy"] or self._wizard is not None:
+        return
+      self._status.update({
+        "busy": False,
+        "action": action,
+        "title": title,
+        "detail": detail,
+        "error": True,
+        "done": False,
+        "output_path": "",
+      })
+
   def _start_bg(self, action: str, title: str, detail: str, target) -> bool:
     with self._lock:
       if self._status["busy"] or self._wizard is not None:
@@ -230,6 +259,7 @@ class TacomaPortRunner:
         "detail": detail,
         "error": False,
         "done": False,
+        "output_path": "",
       })
       self._worker = threading.Thread(target=target, name=f"tacoma_{action}", daemon=True)
       self._worker.start()
@@ -245,14 +275,7 @@ class TacomaPortRunner:
     if can_scan_fn is not None:
       ok, reason = can_scan_fn()
       if not ok:
-        self._set(
-          busy=False,
-          action="uds",
-          title="ECU scan blocked",
-          detail=reason or "Park and disengage first.",
-          error=True,
-          done=False,
-        )
+        self._reject_if_idle("uds", "ECU scan blocked", reason or "Park and disengage first.")
         return False
 
     def _run():
@@ -283,12 +306,79 @@ class TacomaPortRunner:
           detail=f"{type(exc).__name__}: {exc}",
           error=True,
           done=False,
+          output_path="",
         )
 
     return self._start_bg(
       "uds",
       "Scanning ECUs + EPS CPU",
       "Leasing Panda briefly for 11-bit P5 and 29-bit P6 UDS + DTCs...",
+      _run,
+    )
+
+  def start_eps_codeflash_dump(
+    self,
+    *,
+    can_scan_fn: Callable[[], tuple[bool, str]] | None = None,
+    engaged_fn: Callable[[], bool] | None = None,
+    target_fn=find_latest_eps_target,
+    dump_fn=run_eps_codeflash_dump,
+  ) -> bool:
+    if can_scan_fn is not None:
+      ok, reason = can_scan_fn()
+      if not ok:
+        self._reject_if_idle("codeflash", "CodeFlash dump blocked", reason or "Park and disengage first.")
+        return False
+
+    def _run():
+      try:
+        target = target_fn(self._out_dir)
+
+        def on_progress(status: dict[str, Any]) -> None:
+          stage = status.get("stage", "CodeFlash")
+          state = status.get("status", "running")
+          if "coverage_percent" in status:
+            detail = f"{stage}: {status['coverage_percent']:.1f}% ({status.get('unique_words', 0)}/{status.get('expected_words', 0)} words)"
+          else:
+            detail = f"{stage}: {state}"
+          self._set(title="Dumping EPS CodeFlash", detail=detail)
+
+        result = dump_fn(target, self._out_dir, precheck_fn=can_scan_fn, engaged_fn=engaged_fn, progress_cb=on_progress)
+        complete = result.get("status") == "complete"
+        stock_ok = result.get("stock_application_responding") is True
+        conflicts = int(result.get("conflicts", 0))
+        if not stock_ok:
+          title = "Cycle ignition to restore EPS"
+        elif complete:
+          title = "EPS CodeFlash dump complete"
+        elif conflicts:
+          title = "EPS CodeFlash conflict"
+        else:
+          title = "EPS CodeFlash dump incomplete"
+        self._set(
+          busy=False,
+          action="codeflash",
+          title=title,
+          detail=_format_codeflash_summary(result),
+          error=not (complete and stock_ok),
+          done=complete and stock_ok,
+          output_path=result.get("dump_path") or result.get("run_path") or "",
+        )
+      except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        needs_cycle = "cycle ignition" in err_text.lower()
+        title = "Cycle ignition to restore EPS" if needs_cycle else "EPS CodeFlash dump failed"
+        detail = f"Cycle ignition to restore EPS\n{err_text}" if needs_cycle else err_text
+        exc_result = getattr(exc, "result", None)
+        saved_output = ""
+        if isinstance(exc_result, dict):
+          saved_output = exc_result.get("dump_path") or ""
+        self._set(busy=False, action="codeflash", title=title, detail=detail, error=True, done=False, output_path=saved_output)
+
+    return self._start_bg(
+      "codeflash",
+      "Preparing EPS CodeFlash dump",
+      "Verifying scanned identity, Park, Not Ready, and measured diagnostic route...",
       _run,
     )
 
