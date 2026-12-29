@@ -63,6 +63,24 @@ KEY_TSS3_IDS: dict[int, tuple[int, int, str]] = {
 }
 
 
+READY_FOR_LATERAL_CHECKS: tuple[str, ...] = (
+  "relay_open_verified",
+  "relay_isolated_08a_on_bus2_only",
+  "eps_status_030_32b_on_bus0",
+  "steer_angle_025_32b_on_bus0",
+  "wheel_speeds_0aa_on_bus0",
+  "brake_101_on_bus0",
+  "gas_116_on_bus0",
+  "control_result_081_decoded_on_bus0",
+  "decoded_valid_gear_seen",
+  "zero_request_loss",
+  "zero_eps_inhibit",
+  "stock_lta_seen",
+  "angle_agreement_ok",
+  "signer_responding",
+)
+
+
 def decode_tacoma_vin(vin: str) -> dict:
   m = TACOMA_VIN_RE.match(vin or "")
   if not m:
@@ -388,22 +406,7 @@ def analyze_can_frames(
       "max_eps_sas_angle_diff_deg": max_angle_diff,
     },
     "checks": checks,
-    "ready_for_lateral_drive": all(checks[k] for k in (
-      "relay_open_verified",
-      "relay_isolated_08a_on_bus2_only",
-      "eps_status_030_32b_on_bus0",
-      "steer_angle_025_32b_on_bus0",
-      "wheel_speeds_0aa_on_bus0",
-      "brake_101_on_bus0",
-      "gas_116_on_bus0",
-      "control_result_081_decoded_on_bus0",
-      "decoded_valid_gear_seen",
-      "zero_request_loss",
-      "zero_eps_inhibit",
-      "stock_lta_seen",
-      "angle_agreement_ok",
-      "signer_responding",
-    )),
+    "ready_for_lateral_drive": all(checks[k] for k in READY_FOR_LATERAL_CHECKS),
     "key_ids": key_summary,
   }
 
@@ -427,7 +430,10 @@ def load_route_or_log(
   if p.name.endswith(".can.zst"):
     mpath = p.with_name(p.name.removesuffix(".can.zst") + ".manifest.json")
     if mpath.is_file():
-      manifest = json.loads(mpath.read_text(encoding="utf-8"))
+      try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+      except (OSError, json.JSONDecodeError):
+        manifest = None
       for v in manifest.get("uds", {}).get("vin", {}).values():
         if isinstance(v, dict):
           cand = v.get("vin", "")

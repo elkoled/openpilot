@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import raylib_nb as rl
 
-from openpilot.selfdrive.ui.tacoma_port_runner import TacomaPortRunner
+from openpilot.selfdrive.ui.tacoma_port_runner import (
+  TacomaPortRunner,
+  check_can_scan_uds,
+  get_tacoma_port_runner,
+)
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -23,7 +27,7 @@ class TacomaPortDialog(Widget):
 
   def __init__(self, runner: TacomaPortRunner | None = None):
     super().__init__()
-    self._runner = runner or TacomaPortRunner()
+    self._runner = runner or get_tacoma_port_runner()
     self._status = self._runner.snapshot()
 
     self._uds_btn = self._child(Button("SCAN ECUs + EPS CPU", click_callback=self._on_uds, font_size=36, button_style=ButtonStyle.PRIMARY, border_radius=24))
@@ -43,21 +47,15 @@ class TacomaPortDialog(Widget):
     device.set_override_interactive_timeout(300)
 
   def hide_event(self):
-    self._runner.close()
+    # Keep active guided capture or background scan alive when closing the dialog
     device.set_override_interactive_timeout(None)
     super().hide_event()
 
-  def _is_stationary_disengaged(self) -> bool:
-    if ui_state.engaged:
-      return False
-    if ui_state.is_offroad():
-      return True
-    cs = ui_state.sm["carState"]
-    return bool(cs.standstill or abs(cs.vEgo) < 0.1)
+  def _can_scan_uds(self) -> tuple[bool, str]:
+    return check_can_scan_uds(ui_state)
 
   def _on_uds(self):
-    if self._is_stationary_disengaged():
-      self._runner.start_uds_scan()
+    self._runner.start_uds_scan(can_scan_fn=self._can_scan_uds, engaged_fn=lambda: bool(ui_state.engaged))
 
   def _on_can(self):
     self._runner.start_can_capture(10.0)
@@ -75,9 +73,9 @@ class TacomaPortDialog(Widget):
     self._status = self._runner.snapshot()
     busy = self._status["busy"]
     wiz = self._status["wizard_running"]
-    stationary = self._is_stationary_disengaged()
+    can_scan, _ = self._can_scan_uds()
 
-    self._uds_btn.set_enabled(not busy and not wiz and stationary)
+    self._uds_btn.set_enabled(not busy and not wiz and can_scan)
     self._can_btn.set_enabled(not busy and not wiz)
     self._wizard_btn.set_enabled(not busy)
     self._wizard_btn.set_text("END STEP" if wiz and self._status["wizard_step_active"] else ("START STEP" if wiz else "GUIDED CAPTURE"))

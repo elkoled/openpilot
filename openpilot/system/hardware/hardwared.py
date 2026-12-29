@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, namedtuple
+from pathlib import Path
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
@@ -36,6 +37,28 @@ NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
 TEMP_TAU = 5.   # 5s time constant
 DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect so you get an alert
+TACOMA_SCAN_OFFROAD_HOLD_PATH = Path("/tmp/openpilot-tacoma-scan-offroad")
+
+
+def _active_tacoma_scan_hold() -> bool:
+  try:
+    raw = TACOMA_SCAN_OFFROAD_HOLD_PATH.read_text(encoding="utf-8").strip()
+    pid_text, token = raw.split(" ", 1)
+    if not token:
+      raise ValueError("empty hold token")
+    pid = int(pid_text)
+    os.kill(pid, 0)
+    try:
+      stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+      rp = stat.rfind(")")
+      if rp != -1 and stat[rp + 2:rp + 3] in ("Z", "X", "x"):
+        raise ProcessLookupError("zombie")
+    except FileNotFoundError:
+      raise ProcessLookupError("missing proc") from None
+    return True
+  except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, OSError):
+    TACOMA_SCAN_OFFROAD_HOLD_PATH.unlink(missing_ok=True)
+    return False
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
 
@@ -209,6 +232,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     "ignition": False,
     "not_onroad_cycle": True,
     "device_temp_good": True,
+    "not_tacoma_scan": True,
   }
   startup_conditions: dict[str, bool] = {}
   startup_conditions_prev: dict[str, bool] = {}
@@ -264,6 +288,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       params.put_bool("OnroadCycleRequested", False, block=True)
       offroad_cycle_count = sm.frame
     onroad_conditions["not_onroad_cycle"] = (sm.frame - offroad_cycle_count) >= ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency
+    onroad_conditions["not_tacoma_scan"] = not _active_tacoma_scan_hold()
 
     if sm.updated['pandaStates'] and len(pandaStates) > 0:
 
@@ -275,7 +300,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       in_car = pandaState.harnessStatus != log.PandaState.HarnessStatus.notConnected
 
     elif (time.monotonic() - sm.recv_time['pandaStates']) > DISCONNECT_TIMEOUT:
-      if onroad_conditions["ignition"]:
+      if onroad_conditions["ignition"] and onroad_conditions["not_tacoma_scan"]:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
 

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, GreyBigButton
-from openpilot.selfdrive.ui.tacoma_port_runner import TacomaPortRunner
+from openpilot.selfdrive.ui.tacoma_port_runner import (
+  TacomaPortRunner,
+  check_can_scan_uds,
+  get_tacoma_port_runner,
+)
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.system.ui.widgets.scroller import NavScroller
 
@@ -17,7 +21,7 @@ class TacomaPortPage(NavScroller):
 
   def __init__(self, runner: TacomaPortRunner | None = None):
     super().__init__()
-    self._runner = runner or TacomaPortRunner()
+    self._runner = runner or get_tacoma_port_runner()
 
     self._status_card = GreyBigButton("tacoma port", "Scan ECUs parked or Capture CAN.")
     self._uds_btn = BigButton("scan ECUs + EPS", "UDS + EPS CPU + DTCs")
@@ -59,20 +63,14 @@ class TacomaPortPage(NavScroller):
     global _tacoma_port_active
     _tacoma_port_active = False
     device.set_override_interactive_timeout(None)
-    self._runner.close()
+    # Keep active guided capture or background scan alive when transitioning to onroad view
     super().hide_event()
 
-  def _is_stationary_disengaged(self) -> bool:
-    if ui_state.engaged:
-      return False
-    if ui_state.is_offroad():
-      return True
-    cs = ui_state.sm["carState"]
-    return bool(cs.standstill or abs(cs.vEgo) < 0.1)
+  def _can_scan_uds(self) -> tuple[bool, str]:
+    return check_can_scan_uds(ui_state)
 
   def _on_uds(self):
-    if self._is_stationary_disengaged():
-      self._runner.start_uds_scan()
+    self._runner.start_uds_scan(can_scan_fn=self._can_scan_uds, engaged_fn=lambda: bool(ui_state.engaged))
 
   def _on_can(self):
     self._runner.start_can_capture(10.0)
@@ -92,13 +90,15 @@ class TacomaPortPage(NavScroller):
     snap = self._runner.snapshot()
     busy = snap["busy"]
     wiz = snap["wizard_running"]
-    stationary = self._is_stationary_disengaged()
+    can_scan, scan_reason = self._can_scan_uds()
 
     self._status_card.set_text(snap["title"])
     self._status_card.set_value(snap["detail"])
 
-    self._uds_btn.set_enabled(not busy and not wiz and stationary)
-    self._uds_btn.set_value("park first" if not stationary else ("scanning..." if busy and snap["action"] == "uds" else "UDS + EPS CPU + DTCs"))
+    self._uds_btn.set_enabled(not busy and not wiz and can_scan)
+    self._uds_btn.set_value(
+      scan_reason if not can_scan else ("scanning..." if busy and snap["action"] == "uds" else "UDS + EPS CPU + DTCs")
+    )
 
     self._can_btn.set_enabled(not busy and not wiz)
     self._can_btn.set_value("capturing..." if busy and snap["action"] == "census" else "10s CAN + FD census")

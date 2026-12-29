@@ -1,16 +1,37 @@
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from opendbc.can import CANPacker
+from opendbc.car.structs import CarState
 from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota.tss3 import SIGNER_SID
 from opendbc.car.toyota.values import CAR, DBC
-from openpilot.selfdrive.ui.tacoma_port_runner import TacomaPortRunner
-from tools.scripts.car.analyze_tacoma_route import RELAY_SETTLE_NS, analyze_can_frames, classify_eps_f181, decode_tacoma_vin
-from tools.scripts.car.collect_tacoma_port_data import _tx_addr_from_discovered_rx, partition_query_batches
+from openpilot.selfdrive.ui.tacoma_port_runner import (
+  TacomaPortRunner,
+  _format_analysis_summary,
+  check_can_scan_uds,
+  get_tacoma_port_runner,
+)
+from tools.scripts.car.analyze_tacoma_route import (
+  READY_FOR_LATERAL_CHECKS,
+  RELAY_SETTLE_NS,
+  analyze_can_frames,
+  classify_eps_f181,
+  decode_tacoma_vin,
+)
+from tools.scripts.car.collect_tacoma_port_data import (
+  VehicleNotParkedError,
+  _Bus0StandstillGuard,
+  _tx_addr_from_discovered_rx,
+  direct_panda_lease,
+  partition_query_batches,
+)
 
 
 def _make_base_frames(
@@ -269,6 +290,185 @@ class TestTacomaTools(unittest.TestCase):
       self.assertTrue(analysis_path.is_file())
       saved = json.loads(analysis_path.read_text(encoding="utf-8"))
       self.assertEqual(saved["eps_architecture"]["architecture"], "single_cpu")
+
+  def test_uds_parked_guards_and_bus0_monitor(self):
+    packer = CANPacker(DBC[CAR.TOYOTA_TACOMA_TSS3]["pt"])
+
+    # Bus-0 wire monitor allows 0 kph + Park
+    guard = _Bus0StandstillGuard()
+    ws_addr, ws_dat, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {
+      "WHEEL_SPEED_FL": 0.0, "WHEEL_SPEED_FR": 0.0, "WHEEL_SPEED_RL": 0.0, "WHEEL_SPEED_RR": 0.0,
+    })
+    gp_addr, gp_dat, _ = packer.make_can_msg("GEAR_PACKET", 0, {"GEAR": 128})
+    guard.check_frames([(ws_addr, ws_dat, 0), (gp_addr, gp_dat, 0)])
+
+    # Moving wheel speed aborts immediately
+    ws_m_addr, ws_m_dat, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {
+      "WHEEL_SPEED_FL": 5.0, "WHEEL_SPEED_FR": 5.0, "WHEEL_SPEED_RL": 5.0, "WHEEL_SPEED_RR": 5.0,
+    })
+    with self.assertRaises(VehicleNotParkedError):
+      guard.check_frames([(ws_m_addr, ws_m_dat, 0)])
+
+    # Non-Park gas gear (0x3BF Drive=16) aborts immediately
+    gp_d_addr, gp_d_dat, _ = packer.make_can_msg("GEAR_PACKET", 0, {"GEAR": 16})
+    with self.assertRaises(VehicleNotParkedError):
+      _Bus0StandstillGuard().check_frames([(gp_d_addr, gp_d_dat, 0)])
+
+    # Non-Park hybrid gear (0x127 Drive=3) aborts immediately
+    gh_d_addr, gh_d_dat, _ = packer.make_can_msg("GEAR_PACKET_HYBRID", 0, {"GEAR": 3})
+    with self.assertRaises(VehicleNotParkedError):
+      _Bus0StandstillGuard().check_frames([(gh_d_addr, gh_d_dat, 0)])
+
+    # UI check_can_scan_uds fails closed on MOCK, stale carState, Drive, and engaged
+    def make_ui(*, offroad=False, engaged=False, car_name="toyota", recv_cs=True, recv_cp=True,
+                alive=True, valid=True, standstill=True, v_ego=0.0, gear=CarState.GearShifter.park):
+      sm = SimpleNamespace(
+        data={
+          "carParams": SimpleNamespace(carName=car_name),
+          "carState": SimpleNamespace(standstill=standstill, vEgo=v_ego, gearShifter=gear),
+        },
+        alive={"carState": alive},
+        valid={"carState": valid},
+      )
+      sm.__getitem__ = lambda _self, k: _self.data[k]
+      # Support sm[k] cleanly on a dict-like object
+      class FakeSM:
+        def __init__(self):
+          self.data = sm.data
+          self.alive = sm.alive
+          self.valid = sm.valid
+
+        def __getitem__(self, k):
+          return self.data[k]
+
+      return SimpleNamespace(
+        engaged=engaged,
+        is_offroad=lambda: offroad,
+        received_since_started=lambda s: recv_cs if s == "carState" else recv_cp,
+        sm=FakeSM(),
+      )
+
+    self.assertTrue(check_can_scan_uds(make_ui(offroad=True))[0])
+    self.assertTrue(check_can_scan_uds(make_ui(offroad=False))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(engaged=True))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(car_name="mock"))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(recv_cs=False))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(alive=False))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(valid=False))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(standstill=False, v_ego=0.0))[0])
+    self.assertFalse(check_can_scan_uds(make_ui(gear=CarState.GearShifter.drive))[0])
+
+  def test_direct_panda_lease_exclusivity_and_cleanup_errors(self):
+    import tools.scripts.car.collect_tacoma_port_data as mod
+
+    with tempfile.TemporaryDirectory() as td:
+      td_path = Path(td)
+      lease_path = td_path / "lease"
+      lock_path = td_path / "lease.lock"
+      hold_path = td_path / "hold"
+
+      # Existing live PID in lease file must block acquisition
+      lease_path.write_text(f"{os.getpid()} foreign-holder\n", encoding="utf-8")
+      with (
+        mock.patch.object(mod, "DIRECT_PANDA_LEASE_PATH", lease_path),
+        mock.patch.object(mod, "DIRECT_PANDA_LEASE_LOCK_PATH", lock_path),
+        mock.patch.object(mod, "TACOMA_SCAN_OFFROAD_HOLD_PATH", hold_path),
+        mock.patch.object(mod, "_matching_pids", return_value=[]),
+        mock.patch.object(mod, "card_is_running", return_value=False),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "already holds"):
+          with direct_panda_lease():
+            pass
+
+      # Cleanup failure (set_safety_mode failing) must raise rather than succeed silently
+      lease_path.unlink()
+
+      class FailingCleanupPanda:
+        @staticmethod
+        def wait_for_panda(_s, timeout=3):
+          return True
+
+        def __init__(self, cli=False):
+          self.closed = False
+
+        def set_obd(self, _enabled):
+          pass
+
+        def set_safety_mode(self, _mode):
+          raise RuntimeError("SPI write failed")
+
+        def close(self):
+          self.closed = True
+
+      with (
+        mock.patch.object(mod, "DIRECT_PANDA_LEASE_PATH", lease_path),
+        mock.patch.object(mod, "DIRECT_PANDA_LEASE_LOCK_PATH", lock_path),
+        mock.patch.object(mod, "TACOMA_SCAN_OFFROAD_HOLD_PATH", hold_path),
+        mock.patch.object(mod, "_matching_pids", return_value=[]),
+        mock.patch.object(mod, "card_is_running", return_value=False),
+        mock.patch.dict("sys.modules", {"panda": SimpleNamespace(Panda=FailingCleanupPanda)}),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "Panda restore failed"):
+          with direct_panda_lease():
+            pass
+
+  def test_runner_singleton_wizard_errors_pairing_and_check_counts(self):
+    self.assertIs(get_tacoma_port_runner(), get_tacoma_port_runner())
+
+    # Summary must count all 14 READY_FOR_LATERAL_CHECKS (never '0 checks open' when not ready)
+    checks = dict.fromkeys(READY_FOR_LATERAL_CHECKS, True)
+    checks["zero_request_loss"] = False
+    summary = _format_analysis_summary({
+      "vin": {"vin": "3TYLB5JN4RT000001", "is_tacoma_n400": True, "model_year": 2024, "powertrain": "2.4L"},
+      "eps_architecture": {"architecture": "single_cpu", "calibration_ids": ["8965F0401000"]},
+      "checks": checks,
+      "ready_for_lateral_drive": False,
+    })
+    self.assertIn("CAPTURE ONLY (1 checks open)", summary)
+
+    with tempfile.TemporaryDirectory() as td:
+      out_dir = Path(td) / "port"
+      realdata_dir = Path(td) / "realdata"
+      out_dir.mkdir()
+      route_dir = realdata_dir / "2026-12-29--12-00-00--0"
+      route_dir.mkdir(parents=True)
+
+      # Older .can.zst must NOT shadow newer realdata/<route>/rlog.zst or merge unrelated manifest
+      old_can = out_dir / "tacoma_old.can.zst"
+      old_can.write_bytes(b"old")
+      os.utime(old_can, (1000, 1000))
+
+      other_manifest = out_dir / "tacoma_other_truck.manifest.json"
+      other_manifest.write_text("{corrupt json", encoding="utf-8")
+      os.utime(other_manifest, (1500, 1500))
+
+      new_rlog = route_dir / "rlog.zst"
+      new_rlog.write_bytes(b"rlog")
+      os.utime(new_rlog, (2000, 2000))
+
+      runner = TacomaPortRunner(out_dir=out_dir, realdata_dir=realdata_dir)
+      kind, target = runner._find_latest_target()
+      self.assertEqual(kind, "log")
+      self.assertEqual(target, new_rlog)
+
+      # Fake wizard stop error must surface as error=True, done=False
+      class FailingWizard:
+        can_path = out_dir / "wiz.can.zst"
+
+        def stop(self):
+          return self.can_path, 5, "disk full"
+
+        def status(self):
+          return {"step_idx": 0, "total": 10, "step_id": "s", "desc": "d", "active": False, "packets": 5, "error": "disk full"}
+
+      runner._wizard = FailingWizard()
+      runner.close()  # close must NOT tear down active wizard
+      self.assertIsNotNone(runner._wizard)
+      runner.wizard_finish(block=True)
+      snap = runner.snapshot()
+      self.assertTrue(snap["error"])
+      self.assertFalse(snap["done"])
+      self.assertIn("disk full", snap["detail"])
 
 
 if __name__ == "__main__":

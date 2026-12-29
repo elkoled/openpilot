@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from opendbc.car.structs import CarState
 from openpilot.common.utils import atomic_write
 from tools.scripts.car.analyze_tacoma_route import (
+  READY_FOR_LATERAL_CHECKS,
   RELAY_SETTLE_NS,
   analyze_can_frames,
   decode_tacoma_vin,
@@ -21,6 +24,55 @@ from tools.scripts.car.collect_tacoma_port_data import (
 
 DEFAULT_PORT_DIR = Path("/data/tacoma_port")
 DEFAULT_REALDATA_DIR = Path("/data/media/0/realdata")
+
+_SHARED_RUNNER_LOCK = threading.Lock()
+_SHARED_RUNNER: TacomaPortRunner | None = None
+
+
+def get_tacoma_port_runner() -> TacomaPortRunner:
+  """Return the process-wide TacomaPortRunner so UI close/reopen keeps active scans and wizard sessions."""
+  global _SHARED_RUNNER
+  with _SHARED_RUNNER_LOCK:
+    if _SHARED_RUNNER is None:
+      _SHARED_RUNNER = TacomaPortRunner()
+    return _SHARED_RUNNER
+
+
+def check_can_scan_uds(ui_state: Any) -> tuple[bool, str]:
+  """Fail-closed UI guard for active UDS scanning.
+
+  Allows scanning when offroad (where live bus-0 CAN standstill monitoring still
+  enforces Park/0 kph before any TX), or when onroad with live, valid, non-MOCK
+  carState confirming standstill, Park, and disengaged.
+  """
+  if getattr(ui_state, "engaged", False):
+    return False, "disengage first"
+  if ui_state.is_offroad():
+    return True, ""
+
+  sm = getattr(ui_state, "sm", None)
+  if sm is None:
+    return False, "waiting for carState"
+  received_fn = getattr(ui_state, "received_since_started", None)
+  if callable(received_fn):
+    if not received_fn("carParams"):
+      return False, "waiting for carParams"
+    if not received_fn("carState"):
+      return False, "waiting for carState"
+  sm_data = getattr(sm, "data", sm)
+  cp = sm["carParams"] if "carParams" in sm_data else getattr(ui_state, "CP", None)
+  car_name = getattr(cp, "carName", "") if cp is not None else ""
+  if not car_name or car_name == "mock":
+    return False, "cannot verify Park (MOCK)"
+  if not sm.alive.get("carState", False) or not sm.valid.get("carState", False):
+    return False, "carState not valid"
+
+  cs = sm["carState"]
+  if not (bool(cs.standstill) and abs(float(cs.vEgo)) < 0.1):
+    return False, "stop completely first"
+  if cs.gearShifter != CarState.GearShifter.park:
+    return False, "shift into Park"
+  return True, ""
 
 
 def _format_uds_summary(uds: dict[str, Any]) -> str:
@@ -70,17 +122,19 @@ def _format_analysis_summary(report: dict[str, Any]) -> str:
   eps_ids = ",".join(eps.get("calibration_ids", []))
   eps_txt = f"{eps_arch} ({eps_ids})" if eps_ids else eps_arch
   checks = report.get("checks", {})
-  missing = [k for k in (
-    "relay_open_verified",
-    "relay_isolated_08a_on_bus2_only",
-    "eps_status_030_32b_on_bus0",
-    "steer_angle_025_32b_on_bus0",
-    "decoded_valid_gear_seen",
-    "stock_lta_seen",
-    "signer_responding",
-  ) if not checks.get(k)]
+  missing = [k for k in READY_FOR_LATERAL_CHECKS if not checks.get(k)]
   verdict = "READY" if report.get("ready_for_lateral_drive") else f"CAPTURE ONLY ({len(missing)} checks open)"
   return f"{verdict}\nVIN: {vin_txt}\nEPS: {eps_txt}"
+
+
+def _read_json_safe(path: Path | None) -> dict[str, Any] | None:
+  if path is None or not path.is_file():
+    return None
+  try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
+  except (OSError, json.JSONDecodeError):
+    return None
 
 
 class TacomaPortRunner:
@@ -93,6 +147,7 @@ class TacomaPortRunner:
     self._worker: threading.Thread | None = None
     self._wizard: TacomaWizardSession | None = None
     self._last_prefix: Path | None = None
+    self._session_uds: dict[str, Any] | None = None
     self._status: dict[str, Any] = {
       "busy": False,
       "action": "idle",
@@ -108,22 +163,25 @@ class TacomaPortRunner:
       "output_path": "",
     }
 
+  def _new_prefix(self) -> Path:
+    self._out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    candidate = self._out_dir / f"tacoma_{stamp}"
+    if candidate == self._last_prefix or candidate.with_suffix(".can.zst").exists() or candidate.with_suffix(".manifest.json").exists():
+      candidate = self._out_dir / f"tacoma_{stamp}_{time.monotonic_ns() % 1000000:06d}"
+    self._last_prefix = candidate
+    return candidate
+
   def _session_prefix(self) -> Path:
     self._out_dir.mkdir(parents=True, exist_ok=True)
     if self._last_prefix is None:
-      stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-      self._last_prefix = self._out_dir / f"tacoma_{stamp}"
+      return self._new_prefix()
     return self._last_prefix
 
-  def _merge_manifest(self, updates: dict[str, Any]) -> Path:
-    prefix = self._session_prefix()
-    mpath = prefix.with_suffix(".manifest.json")
-    data: dict[str, Any] = {}
-    if mpath.is_file():
-      try:
-        data = json.loads(mpath.read_text(encoding="utf-8"))
-      except (OSError, json.JSONDecodeError):
-        data = {}
+  def _merge_manifest(self, updates: dict[str, Any], prefix: Path | None = None) -> Path:
+    target_prefix = prefix or self._session_prefix()
+    mpath = target_prefix.with_suffix(".manifest.json")
+    data = _read_json_safe(mpath) or {}
     data.update(updates)
     data["updated_mono_s"] = round(time.monotonic(), 3)
     with atomic_write(str(mpath), "w", overwrite=True) as f:
@@ -166,10 +224,38 @@ class TacomaPortRunner:
       self._worker.start()
       return True
 
-  def start_uds_scan(self, *, uds_fn=run_direct_panda_uds_sweep) -> bool:
+  def start_uds_scan(
+    self,
+    *,
+    uds_fn=run_direct_panda_uds_sweep,
+    can_scan_fn: Callable[[], tuple[bool, str]] | None = None,
+    engaged_fn: Callable[[], bool] | None = None,
+  ) -> bool:
+    if can_scan_fn is not None:
+      ok, reason = can_scan_fn()
+      if not ok:
+        self._set(
+          busy=False,
+          action="uds",
+          title="ECU scan blocked",
+          detail=reason or "Park and disengage first.",
+          error=True,
+          done=False,
+        )
+        return False
+
     def _run():
       try:
-        uds = uds_fn()
+        if can_scan_fn is not None:
+          ok, reason = can_scan_fn()
+          if not ok:
+            raise RuntimeError(reason or "Vehicle not parked or engaged")
+        if uds_fn is run_direct_panda_uds_sweep:
+          uds = uds_fn(precheck_fn=can_scan_fn, engaged_fn=engaged_fn)
+        else:
+          uds = uds_fn()
+        with self._lock:
+          self._session_uds = uds
         mpath = self._merge_manifest({"uds": uds})
         self._set(
           busy=False,
@@ -232,30 +318,45 @@ class TacomaPortRunner:
     with self._lock:
       if self._status["busy"] or self._wizard is not None:
         return False
-      # Start a fresh timestamped prefix for each guided capture
-      stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-      self._out_dir.mkdir(parents=True, exist_ok=True)
-      self._last_prefix = self._out_dir / f"tacoma_{stamp}"
-      wiz = TacomaWizardSession(self._last_prefix)
-      self._wizard = wiz
+      self._status["busy"] = True
+      session_uds = self._session_uds
+
+    wiz: TacomaWizardSession | None = None
     try:
+      prefix = self._new_prefix()
+      if session_uds is not None:
+        # Carry forward this session's UDS scan into the wizard's exact sibling manifest
+        self._merge_manifest({"uds": session_uds}, prefix=prefix)
+      wiz = TacomaWizardSession(prefix)
       wiz.start()
       wst = wiz.status()
-      self._set(
-        busy=False,
-        action="wizard",
-        title=f"Guided capture 1/{wst['total']}",
-        detail=wst["desc"],
-        error=False,
-        done=False,
-        wizard_running=True,
-        output_path=str(wiz.can_path),
-      )
+      with self._lock:
+        self._wizard = wiz
+        self._status.update({
+          "busy": False,
+          "action": "wizard",
+          "title": f"Guided capture 1/{wst['total']}",
+          "detail": wst["desc"],
+          "error": False,
+          "done": False,
+          "wizard_running": True,
+          "output_path": str(wiz.can_path),
+        })
       return True
     except Exception as exc:
-      with self._lock:
-        self._wizard = None
-      self._set(title="Wizard failed", detail=f"{type(exc).__name__}: {exc}", error=True, done=False, wizard_running=False)
+      if wiz is not None:
+        try:
+          wiz.stop(timeout_s=1.0)
+        except Exception:
+          pass
+      self._set(
+        busy=False,
+        title="Wizard failed",
+        detail=f"{type(exc).__name__}: {exc}",
+        error=True,
+        done=False,
+        wizard_running=False,
+      )
       return False
 
   def wizard_toggle_step(self) -> None:
@@ -263,7 +364,11 @@ class TacomaPortRunner:
       wiz = self._wizard
     if wiz is None:
       return
-    has_more = wiz.toggle_step()
+    try:
+      has_more = wiz.toggle_step()
+    except Exception as exc:
+      self._set(title="Wizard step error", detail=f"{type(exc).__name__}: {exc}", error=True)
+      return
     if not has_more:
       self.wizard_finish()
       return
@@ -271,7 +376,8 @@ class TacomaPortRunner:
     phase = "RECORDING" if wst["active"] else "NEXT"
     self._set(
       title=f"{phase} {wst['step_idx'] + 1}/{wst['total']}: {wst['step_id']}",
-      detail=wst["desc"],
+      detail=wst["error"] or wst["desc"],
+      error=bool(wst["error"]),
     )
 
   def wizard_skip_step(self) -> None:
@@ -279,51 +385,120 @@ class TacomaPortRunner:
       wiz = self._wizard
     if wiz is None:
       return
-    has_more = wiz.skip_step()
+    try:
+      has_more = wiz.skip_step()
+    except Exception as exc:
+      self._set(title="Wizard step error", detail=f"{type(exc).__name__}: {exc}", error=True)
+      return
     if not has_more:
       self.wizard_finish()
       return
     wst = wiz.status()
     self._set(
       title=f"NEXT {wst['step_idx'] + 1}/{wst['total']}: {wst['step_id']}",
-      detail=wst["desc"],
+      detail=wst["error"] or wst["desc"],
+      error=bool(wst["error"]),
     )
 
-  def wizard_finish(self) -> None:
+  def wizard_finish(self, *, block: bool = False) -> None:
     with self._lock:
       wiz = self._wizard
+      if wiz is None:
+        return
       self._wizard = None
-    if wiz is None:
-      return
-    can_path, packets = wiz.stop()
-    self._set(
-      busy=False,
-      action="wizard",
-      title="Guided capture saved",
-      detail=f"Saved {packets} CAN batches to {can_path.name}. Tap Analyze to inspect.",
-      error=False,
-      done=True,
-      wizard_running=False,
-      wizard_step_active=False,
-      output_path=str(can_path),
-    )
+      self._status.update({
+        "busy": True,
+        "action": "wizard",
+        "title": "Saving guided capture...",
+        "detail": "Flushing compressed CAN and pandaStates stream...",
+        "error": False,
+        "done": False,
+        "wizard_running": False,
+        "wizard_step_active": False,
+      })
 
-  def _find_latest_log_and_manifest(self) -> tuple[Path | None, Path | None]:
-    can_files = sorted(self._out_dir.glob("*.can.zst"), key=lambda p: p.stat().st_mtime, reverse=True) if self._out_dir.is_dir() else []
-    manifests = sorted(self._out_dir.glob("*.manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True) if self._out_dir.is_dir() else []
-    log_path = can_files[0] if can_files else None
-    if log_path is None and self._realdata_dir.is_dir():
-      rlogs = sorted(self._realdata_dir.glob("*/rlog.zst"), key=lambda p: p.stat().st_mtime, reverse=True)
-      if rlogs:
-        log_path = rlogs[0]
-    manifest_path = manifests[0] if manifests else None
-    return log_path, manifest_path
+    def _finish():
+      try:
+        can_path, packets, err = wiz.stop()
+        if err:
+          self._set(
+            busy=False,
+            action="wizard",
+            title="Guided capture error",
+            detail=err,
+            error=True,
+            done=False,
+            wizard_running=False,
+            wizard_step_active=False,
+            output_path=str(can_path),
+          )
+        else:
+          self._set(
+            busy=False,
+            action="wizard",
+            title="Guided capture saved",
+            detail=f"Saved {packets} CAN batches to {can_path.name}. Tap Analyze to inspect.",
+            error=False,
+            done=True,
+            wizard_running=False,
+            wizard_step_active=False,
+            output_path=str(can_path),
+          )
+      except Exception as exc:
+        self._set(
+          busy=False,
+          action="wizard",
+          title="Guided capture error",
+          detail=f"{type(exc).__name__}: {exc}",
+          error=True,
+          done=False,
+          wizard_running=False,
+          wizard_step_active=False,
+        )
+
+    if block:
+      _finish()
+    else:
+      t = threading.Thread(target=_finish, name="tacoma_wizard_finish", daemon=True)
+      with self._lock:
+        self._worker = t
+      t.start()
+
+  def _find_latest_target(self) -> tuple[str | None, Path | None]:
+    """Return ('log'|'manifest', path) for the single newest capture across port dir and realdata."""
+    candidates: list[tuple[float, str, Path]] = []
+    if self._out_dir.is_dir():
+      for p in self._out_dir.glob("*.can.zst"):
+        try:
+          candidates.append((p.stat().st_mtime, "log", p))
+        except OSError:
+          pass
+      for p in self._out_dir.glob("*.manifest.json"):
+        # If this manifest is the exact sibling of an existing .can.zst, let the .can.zst represent the pair
+        sibling_can = p.with_name(p.name.removesuffix(".manifest.json") + ".can.zst")
+        if sibling_can.is_file():
+          continue
+        try:
+          candidates.append((p.stat().st_mtime, "manifest", p))
+        except OSError:
+          pass
+    if self._realdata_dir.is_dir():
+      for p in self._realdata_dir.glob("*/rlog.zst"):
+        try:
+          candidates.append((p.stat().st_mtime, "log", p))
+        except OSError:
+          pass
+    if not candidates:
+      return None, None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, kind, path = candidates[0]
+    return kind, path
 
   def start_analyze(self) -> bool:
     def _run():
       try:
-        log_path, manifest_path = self._find_latest_log_and_manifest()
-        if log_path is None and manifest_path is None:
+        kind, target_path = self._find_latest_target()
+        if kind is None or target_path is None:
           self._set(
             busy=False,
             action="analyze",
@@ -334,12 +509,10 @@ class TacomaPortRunner:
           )
           return
 
-        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path is not None else None
-        if log_path is not None:
-          frames, car_vin, car_fw, relay_intervals, companion, relay_malfunction = load_route_or_log(str(log_path))
-          eff_manifest = companion or manifest_data
-          if not car_vin and eff_manifest:
-            for v in eff_manifest.get("uds", {}).get("vin", {}).values():
+        if kind == "log":
+          frames, car_vin, car_fw, relay_intervals, companion, relay_malfunction = load_route_or_log(str(target_path))
+          if not car_vin and companion:
+            for v in companion.get("uds", {}).get("vin", {}).values():
               if isinstance(v, dict) and v.get("vin"):
                 car_vin = v["vin"]
                 break
@@ -350,21 +523,26 @@ class TacomaPortRunner:
             relay_open_intervals=relay_intervals,
             relay_settle_ns=RELAY_SETTLE_NS,
             relay_malfunction_seen=relay_malfunction,
-            manifest=eff_manifest,
+            manifest=companion,
           )
-          out_path = log_path.with_suffix(".analysis.json")
+          if target_path.name == "rlog.zst":
+            out_name = f"{target_path.parent.name}.analysis.json"
+          else:
+            out_name = target_path.name.removesuffix(".can.zst") + ".analysis.json"
         else:
-          assert manifest_path is not None and manifest_data is not None
+          manifest_data = _read_json_safe(target_path)
+          if manifest_data is None:
+            raise ValueError(f"Unreadable manifest: {target_path.name}")
           car_vin = ""
           for v in manifest_data.get("uds", {}).get("vin", {}).values():
             if isinstance(v, dict) and v.get("vin"):
               car_vin = v["vin"]
               break
           report = analyze_can_frames([], car_vin=car_vin, manifest=manifest_data)
-          out_path = manifest_path.with_suffix(".analysis.json")
+          out_name = target_path.name.removesuffix(".manifest.json") + ".analysis.json"
 
         self._out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = self._out_dir / out_path.name
+        out_path = self._out_dir / out_name
         with atomic_write(str(out_path), "w", overwrite=True) as f:
           json.dump(report, f, indent=2)
 
@@ -395,5 +573,5 @@ class TacomaPortRunner:
     )
 
   def close(self) -> None:
-    if self._wizard is not None:
-      self.wizard_finish()
+    """UI detach hook: intentionally keeps active background scans and guided captures alive."""
+    return
