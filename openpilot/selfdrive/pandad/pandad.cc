@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <memory>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -46,6 +47,7 @@ constexpr uint64_t TSS3_PARAM_POLL_NS = 250ULL * 1000ULL * 1000ULL;
 constexpr char TSS3_NATIVE_CATCH_PATH[] = "/tmp/tss3-oracle-native-catch.json";
 constexpr char TSS3_NATIVE_NOTIFY_PATH[] = "/tmp/tss3-oracle-native-catch.sock";
 constexpr char TSS3_WARM_WORKER_PATH[] = "/tmp/tss3-oracle-warm-worker.sock";
+constexpr char TSS3_WARM_WORKER_PID_PATH[] = "/tmp/tss3-oracle-warm-worker.pid";
 // Mirrors ToyotaSafetyFlags.TSS3 in opendbc/car/toyota/values.py. Any Toyota
 // platform OpenDBC marks TSS3 sets this safety param bit, so the catcher
 // follows the platform list instead of matching one car.
@@ -147,10 +149,18 @@ public:
 private:
   enum class State { DISARMED, ARMED, PREWARM, WAIT_SLEEP, CATCHING, CAUGHT, WAIT_OFF };
 
-  bool tss3_auto_enabled() {
-    if (!params_.getBool("Tss3OracleAutoArm")) return false;
+  bool tss3_warm_worker_alive() const {
     struct stat st = {};
     if (stat(TSS3_WARM_WORKER_PATH, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+    std::ifstream pid_file(TSS3_WARM_WORKER_PID_PATH);
+    pid_t pid = 0;
+    if (!(pid_file >> pid) || pid <= 1) return false;
+    return kill(pid, 0) == 0 || errno == EPERM;
+  }
+
+  bool tss3_auto_enabled() {
+    if (!params_.getBool("Tss3OracleAutoArm")) return false;
+    if (!tss3_warm_worker_alive()) return false;
     const std::string cp_bytes = params_.get("CarParamsPersistent");
     if (cp_bytes.empty()) return false;
     try {

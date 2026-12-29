@@ -24,9 +24,10 @@ STATUS_SCHEMA = "tss3-oracle-auto-arm-status-v1"
 NATIVE_CATCH_PATH = Path(os.getenv("TSS3_ORACLE_NATIVE_CATCH", "/tmp/tss3-oracle-native-catch.json"))
 NATIVE_NOTIFY_PATH = Path(os.getenv("TSS3_ORACLE_NATIVE_NOTIFY", "/tmp/tss3-oracle-native-catch.sock"))
 WARM_WORKER_PATH = Path(os.getenv("TSS3_ORACLE_WARM_WORKER", "/tmp/tss3-oracle-warm-worker.sock"))
+WARM_WORKER_PID_PATH = Path(os.getenv("TSS3_ORACLE_WARM_WORKER_PID", "/tmp/tss3-oracle-warm-worker.pid"))
 
 _exit_requested = False
-_child: subprocess.Popen[str] | None = None
+_child: subprocess.Popen[bytes] | None = None
 _child_lock = threading.Lock()
 _listener: socket.socket | None = None
 _warm_worker: subprocess.Popen[str] | None = None
@@ -78,6 +79,7 @@ def _stop_warm_worker() -> None:
         os.killpg(proc.pid, signal.SIGKILL)
       except ProcessLookupError:
         pass
+  WARM_WORKER_PID_PATH.unlink(missing_ok=True)
   WARM_WORKER_PATH.unlink(missing_ok=True)
 
 
@@ -110,10 +112,13 @@ def _start_warm_worker(*, publish_ready_status: bool = True) -> bool:
   deadline = time.monotonic() + 15.0
   while time.monotonic() < deadline and not _exit_requested:
     if proc.poll() is not None:
-      _write_status("error", f"warm oracle worker exited during startup: {proc.returncode}")
-      _warm_worker = None
+      rc = proc.returncode
+      _stop_warm_worker()
+      _write_status("error", f"warm oracle worker exited during startup: {rc}")
       return False
     if WARM_WORKER_PATH.is_socket():
+      with atomic_write(str(WARM_WORKER_PID_PATH), "w", overwrite=True) as f:
+        f.write(f"{proc.pid}\n")
       if publish_ready_status:
         _write_status("armed", "Automatic TSS3 oracle uploader is warm and waiting for native vehicle wake/start detection.")
       return True
@@ -232,10 +237,6 @@ def _run_bringup(native_catch_path: Path, native_catch: dict[str, Any], *, catch
       stdin=subprocess.DEVNULL,
       stdout=subprocess.PIPE,
       stderr=subprocess.STDOUT,
-      text=True,
-      encoding="utf-8",
-      errors="replace",
-      bufsize=1,
       start_new_session=True,
     )
   except OSError as exc:
@@ -248,32 +249,47 @@ def _run_bringup(native_catch_path: Path, native_catch: dict[str, Any], *, catch
   report = OracleStatus()
   try:
     assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    buf = b""
+
+    def handle_line(raw: str) -> None:
+      log.write(raw)
+      log.flush()
+      row = report.feed(raw)
+      if row is not None:
+        _write_status(
+          "running",
+          row["detail"],
+          run_dir=str(run_dir),
+          backend_stage=row["stage"],
+          backend_progress=row["progress"],
+          backend_done=row["done"],
+          backend_error=row["error"],
+        )
+
     with log_path.open("w", encoding="utf-8") as log:
       while True:
         if _exit_requested:
           _terminate_child()
           break
-        ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+        ready, _, _ = select.select([fd], [], [], 0.1)
         if not ready:
           if proc.poll() is not None:
             break
           continue
-        raw = proc.stdout.readline()
-        if not raw:
+        try:
+          chunk = os.read(fd, 4096)
+        except BlockingIOError:
+          continue
+        if not chunk:
           break
-        log.write(raw)
-        log.flush()
-        row = report.feed(raw)
-        if row is not None:
-          _write_status(
-            "running",
-            row["detail"],
-            run_dir=str(run_dir),
-            backend_stage=row["stage"],
-            backend_progress=row["progress"],
-            backend_done=row["done"],
-            backend_error=row["error"],
-          )
+        buf += chunk
+        while b"\n" in buf:
+          line_bytes, buf = buf.split(b"\n", 1)
+          handle_line((line_bytes + b"\n").decode("utf-8", errors="replace"))
+      if buf and not _exit_requested:
+        handle_line(buf.decode("utf-8", errors="replace"))
 
     try:
       returncode = proc.wait(timeout=2.0)
@@ -282,7 +298,10 @@ def _run_bringup(native_catch_path: Path, native_catch: dict[str, Any], *, catch
         os.killpg(proc.pid, signal.SIGKILL)
       except ProcessLookupError:
         pass
-      returncode = proc.wait()
+      try:
+        returncode = proc.wait(timeout=1.0)
+      except subprocess.TimeoutExpired:
+        returncode = -int(signal.SIGKILL)
   finally:
     with _child_lock:
       _child = None
