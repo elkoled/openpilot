@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Collect Tacoma TSS 3.0 UDS firmware, DTCs, per-bus CAN census, and guided bookmarks."""
 import argparse
+import contextlib
 import json
+import os
 import select
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -12,13 +15,21 @@ from pathlib import Path
 import zstandard as zstd
 
 import openpilot.cereal.messaging as messaging
+from opendbc.car.can_definitions import CanData
 from opendbc.car.ecu_addrs import get_all_ecu_addrs
 from opendbc.car.fw_query_definitions import StdQueries
 from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
+from opendbc.car.structs import CarParams
 from opendbc.car.uds import FUNCTIONAL_ADDRS, get_dtc_num_as_str, get_dtc_status_names
 from opendbc.car.vin import VIN_UNKNOWN, get_vin, is_valid_vin
 from openpilot.common.params import Params
+from openpilot.common.utils import atomic_write
 from openpilot.selfdrive.car.card import can_comm_callbacks
+from openpilot.selfdrive.pandad.pandad import (
+  DIRECT_PANDA_LEASE_PATH,
+  DIRECT_PANDA_LEASE_READY_PATH,
+  DIRECT_PANDA_LEASE_SIGNAL,
+)
 from tools.scripts.car.analyze_tacoma_route import classify_eps_f181
 
 EXT_DIAG_REQUEST = b'\x10\x03'
@@ -108,6 +119,113 @@ TACOMA_WIZARD_STEPS: list[tuple[str, str]] = [
 def card_is_running() -> bool:
   res = subprocess.run(["pgrep", "-f", "selfdrive.car.card"], capture_output=True, check=False)
   return res.returncode == 0
+
+
+def _matching_pids(pattern: str) -> list[int]:
+  res = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, check=False)
+  if res.returncode != 0:
+    return []
+  pids = []
+  for tok in res.stdout.split():
+    try:
+      pid = int(tok)
+      if pid != os.getpid():
+        pids.append(pid)
+    except ValueError:
+      pass
+  return pids
+
+
+@contextlib.contextmanager
+def direct_panda_lease(timeout_s: float = 5.0):
+  """Cooperatively pause pandad via SIGWINCH and yield an exclusive Python Panda handle."""
+  from panda import Panda
+
+  lease = f"{os.getpid()} tacoma-port-{os.getpid()}-{time.monotonic_ns()}"
+  wrapper_pids = _matching_pids("openpilot.selfdrive.pandad.pandad")
+  native_pids = _matching_pids(r"(^|/)pandad$")
+  if native_pids and not wrapper_pids:
+    raise RuntimeError("Native pandad is running without its managed wrapper. Stop pandad before direct UDS scan.")
+
+  lease_written = False
+  panda = None
+  try:
+    if wrapper_pids:
+      with atomic_write(str(DIRECT_PANDA_LEASE_PATH), "w", overwrite=True) as f:
+        f.write(lease + "\n")
+      lease_written = True
+      for pid in wrapper_pids:
+        try:
+          os.kill(pid, DIRECT_PANDA_LEASE_SIGNAL)
+        except ProcessLookupError:
+          pass
+      deadline = time.monotonic() + timeout_s
+      granted = False
+      while time.monotonic() < deadline:
+        try:
+          if DIRECT_PANDA_LEASE_READY_PATH.read_text(encoding="utf-8").strip() == lease:
+            granted = True
+            break
+        except FileNotFoundError:
+          pass
+        time.sleep(0.02)
+      if not granted:
+        raise RuntimeError("Timed out waiting for pandad to grant direct Panda lease.")
+
+    if not Panda.wait_for_panda(None, timeout=3):
+      raise RuntimeError("No Panda detected on USB or SPI.")
+    panda = Panda(cli=False)
+    yield panda
+  finally:
+    if panda is not None:
+      try:
+        panda.set_obd(False)
+      except Exception:
+        pass
+      try:
+        panda.set_safety_mode(CarParams.SafetyModel.noOutput)
+      except Exception:
+        pass
+      try:
+        panda.close()
+      except Exception:
+        pass
+    if lease_written:
+      try:
+        if DIRECT_PANDA_LEASE_PATH.read_text(encoding="utf-8").strip() == lease:
+          DIRECT_PANDA_LEASE_PATH.unlink(missing_ok=True)
+      except FileNotFoundError:
+        pass
+
+
+def run_direct_panda_uds_sweep(timeout_s: float = 5.0) -> dict:
+  """Run the full 11-bit P5 + 29-bit P6 UDS, EPS CPU, and DTC sweep using a direct Panda lease."""
+  with direct_panda_lease(timeout_s=timeout_s) as panda:
+    for bus in range(3):
+      panda.set_canfd_auto(bus, False)
+
+    def can_recv(wait_for_one: bool = False) -> list[list[CanData]]:
+      if wait_for_one:
+        deadline = time.monotonic() + 0.05
+        while time.monotonic() < deadline:
+          raw = panda.can_recv()
+          if raw:
+            return [[CanData(addr, bytes(dat), src) for addr, dat, src in raw]]
+          time.sleep(0.002)
+        return []
+      raw = panda.can_recv()
+      return [[CanData(addr, bytes(dat), src) for addr, dat, src in raw]] if raw else []
+
+    def can_send(msgs: list[CanData]) -> None:
+      panda.can_send_many([(m.address, m.dat, m.src) for m in msgs], fd=False)
+
+    def set_obd(enabled: bool) -> bool:
+      panda.set_safety_mode(CarParams.SafetyModel.elm327, 0 if enabled else 1)
+      panda.set_obd(enabled)
+      panda.can_clear(0xFFFF)
+      return True
+
+    return query_uds_sweep(can_recv, can_send, set_obd)
 
 
 class BoundedObdMux:
@@ -332,6 +450,115 @@ def capture_can_census(duration_s: float = 10.0) -> dict:
   return {"duration_s": round(elapsed, 2), "frames": census, "camry_diff": camry_diff}
 
 
+class TacomaWizardSession:
+  """Background CAN + pandaStates recorder with step-by-step touchscreen or CLI bookmarks."""
+
+  def __init__(self, out_prefix: Path):
+    self.out_prefix = out_prefix
+    self.can_path = out_prefix.with_suffix(".can.zst")
+    self.events_path = out_prefix.with_suffix(".events.jsonl")
+    self._lock = threading.Lock()
+    self._stop_event = threading.Event()
+    self._thread: threading.Thread | None = None
+    self._ev_file = None
+    self._step_idx = 0
+    self._step_active = False
+    self._last_mono = 0
+    self._can_packets = 0
+    self._error: str | None = None
+
+  def start(self) -> None:
+    self.out_prefix.parent.mkdir(parents=True, exist_ok=True)
+    self._ev_file = open(self.events_path, "w", encoding="utf-8")
+    self._thread = threading.Thread(target=self._pump_loop, name="tacoma_wizard", daemon=True)
+    self._thread.start()
+
+  def _pump_loop(self) -> None:
+    can_sock = messaging.sub_sock("can", conflate=False)
+    ps_sock = messaging.sub_sock("pandaStates", conflate=False)
+    compressor = zstd.ZstdCompressor()
+    try:
+      with open(self.can_path, "wb") as raw_f, compressor.stream_writer(raw_f) as can_f:
+        while not self._stop_event.is_set():
+          got = False
+          for raw in messaging.drain_sock_raw(ps_sock):
+            can_f.write(raw)
+            got = True
+          for raw in messaging.drain_sock_raw(can_sock):
+            can_f.write(raw)
+            evt = messaging.log_from_bytes(raw)
+            with self._lock:
+              self._last_mono = evt.logMonoTime
+              self._can_packets += 1
+            got = True
+          if not got:
+            time.sleep(0.01)
+    except Exception as exc:
+      with self._lock:
+        self._error = f"{type(exc).__name__}: {exc}"
+
+  def _write_event(self, payload: dict) -> None:
+    if self._ev_file is not None:
+      self._ev_file.write(json.dumps(payload) + "\n")
+      self._ev_file.flush()
+
+  def toggle_step(self) -> bool:
+    """Start current step or end it and advance. Returns False when all steps are done."""
+    with self._lock:
+      if self._step_idx >= len(TACOMA_WIZARD_STEPS):
+        return False
+      step_id, _ = TACOMA_WIZARD_STEPS[self._step_idx]
+      mono = self._last_mono
+      if not self._step_active:
+        self._step_active = True
+        self._write_event({"step": step_id, "phase": "start", "logMonoTime": mono, "monoS": time.monotonic()})
+        return True
+      self._step_active = False
+      self._write_event({"step": step_id, "phase": "end", "logMonoTime": mono, "monoS": time.monotonic()})
+      self._step_idx += 1
+      return self._step_idx < len(TACOMA_WIZARD_STEPS)
+
+  def skip_step(self) -> bool:
+    with self._lock:
+      if self._step_idx >= len(TACOMA_WIZARD_STEPS):
+        return False
+      step_id, _ = TACOMA_WIZARD_STEPS[self._step_idx]
+      self._step_active = False
+      self._write_event({"step": step_id, "phase": "skip", "logMonoTime": self._last_mono, "monoS": time.monotonic()})
+      self._step_idx += 1
+      return self._step_idx < len(TACOMA_WIZARD_STEPS)
+
+  def stop(self) -> tuple[Path, int]:
+    self._stop_event.set()
+    if self._thread is not None:
+      self._thread.join(timeout=3.0)
+      self._thread = None
+    with self._lock:
+      if self._step_active and self._step_idx < len(TACOMA_WIZARD_STEPS):
+        step_id, _ = TACOMA_WIZARD_STEPS[self._step_idx]
+        self._write_event({"step": step_id, "phase": "end", "logMonoTime": self._last_mono, "monoS": time.monotonic()})
+        self._step_active = False
+      if self._ev_file is not None:
+        self._ev_file.close()
+        self._ev_file = None
+      return self.can_path, self._can_packets
+
+  def status(self) -> dict:
+    with self._lock:
+      idx = self._step_idx
+      total = len(TACOMA_WIZARD_STEPS)
+      step_id, desc = TACOMA_WIZARD_STEPS[idx] if idx < total else ("done", "All steps completed.")
+      return {
+        "step_idx": idx,
+        "total": total,
+        "step_id": step_id,
+        "desc": desc,
+        "active": self._step_active,
+        "packets": self._can_packets,
+        "error": self._error,
+      }
+
+
 def run_wizard(out_prefix: Path) -> None:
   can_sock = messaging.sub_sock("can", conflate=False)
   ps_sock = messaging.sub_sock("pandaStates", conflate=False)
@@ -383,7 +610,8 @@ def main() -> None:
   parser = argparse.ArgumentParser(description="Collect Tacoma TSS 3.0 porting data (passive by default)")
   parser.add_argument("--out", default="/data/tacoma_port", help="Output path prefix")
   parser.add_argument("--census-seconds", type=float, default=10.0, help="Passive CAN census duration")
-  parser.add_argument("--uds", action="store_true", help="Run active 11-bit + 29-bit UDS sweep (requires card stopped, pandad running)")
+  parser.add_argument("--uds", action="store_true", help="Run active 11-bit + 29-bit UDS sweep")
+  parser.add_argument("--direct-panda", action="store_true", help="Lease Panda directly from pandad for --uds (works without stopping card)")
   parser.add_argument("--force-uds", action="store_true", help="Run --uds even if card appears running")
   parser.add_argument("--wizard", action="store_true", help="Run scripted Tacoma bookmark capture")
   parser.add_argument("--non-interactive", action="store_true", help="Skip vehicle manifest prompt")
@@ -397,22 +625,26 @@ def main() -> None:
     report["manifest"] = prompt_manifest()
 
   if args.uds:
-    if card_is_running() and not args.force_uds:
-      raise SystemExit("Refusing --uds while selfdrive.car.card is running (would conflict on sendcan). Stop card and keep ignition on + pandad running.")
-    print("Waiting for pandad ELM327 mode...")
-    params = Params()
-    ok, model, initial_mux = wait_for_elm327(params)
-    if not ok:
-      raise SystemExit(
-        f"pandad is in safetyModel={model!r}, expected 'elm327'. " +
-        "Run manager with BLOCK=card and ignition on so hardwared publishes deviceState.started=True."
-      )
-    print("Running 11-bit P5 + 29-bit P6 UDS sweep...")
-    can_sock = messaging.sub_sock("can", timeout=50)
-    sendcan_sock = messaging.pub_sock("sendcan")
-    can_recv, can_send = can_comm_callbacks(can_sock, sendcan_sock)
-    mux = BoundedObdMux(params, initial_enabled=initial_mux)
-    report["uds"] = query_uds_sweep(can_recv, can_send, mux.set)
+    if args.direct_panda:
+      print("Leasing Panda directly for 11-bit P5 + 29-bit P6 UDS sweep...")
+      report["uds"] = run_direct_panda_uds_sweep()
+    else:
+      if card_is_running() and not args.force_uds:
+        raise SystemExit("Refusing --uds while selfdrive.car.card is running (use --direct-panda or stop card).")
+      print("Waiting for pandad ELM327 mode...")
+      params = Params()
+      ok, model, initial_mux = wait_for_elm327(params)
+      if not ok:
+        raise SystemExit(
+          f"pandad is in safetyModel={model!r}, expected 'elm327'. " +
+          "Use --direct-panda, or run manager with BLOCK=card and ignition on so hardwared publishes deviceState.started=True."
+        )
+      print("Running 11-bit P5 + 29-bit P6 UDS sweep...")
+      can_sock = messaging.sub_sock("can", timeout=50)
+      sendcan_sock = messaging.pub_sock("sendcan")
+      can_recv, can_send = can_comm_callbacks(can_sock, sendcan_sock)
+      mux = BoundedObdMux(params, initial_enabled=initial_mux)
+      report["uds"] = query_uds_sweep(can_recv, can_send, mux.set)
     for key, info in report["uds"].get("eps_cpu_summary", {}).items():
       print(f"EPS architecture ({key}): {info['architecture']} (cpu_count={info['cpu_count']}, ids={info['calibration_ids']})")
 

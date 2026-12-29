@@ -9,6 +9,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.widgets import DialogResult
 from openpilot.selfdrive.car.toyota_tss3_oracle_kit import tss3_fingerprints
+from openpilot.selfdrive.ui.layouts.settings.tacoma_port import TacomaPortDialog
 from openpilot.selfdrive.ui.layouts.settings.tss3_oracle import Tss3OracleBringupDialog
 from openpilot.selfdrive.ui.tss3_oracle_runner import tool_available
 
@@ -35,6 +36,9 @@ DESCRIPTIONS = {
   'tss3_oracle_manual': tr_noop(
     "TSS3 Toyota platforms. Arm while fully off and in Park, then press the brake and POWER normally. " +
     "The page stays open through RAM-oracle installation and no-reset verification."
+  ),
+  'tacoma_port': tr_noop(
+    "One-tap Tacoma UDS/EPS CPU scan, passive CAN census, guided bookmark capture, and route readiness analysis."
   ),
 }
 
@@ -109,6 +113,14 @@ class DeveloperLayout(Widget):
       enabled=lambda: ui_state.is_offroad() and not ui_state.engaged,
     )
 
+    self._tacoma_port_button = button_item(
+      lambda: tr("Tacoma Port Capture"),
+      lambda: tr("OPEN"),
+      description=lambda: tr(DESCRIPTIONS["tacoma_port"]),
+      callback=self._on_tacoma_port,
+      enabled=lambda: not ui_state.engaged,
+    )
+
 
     self._ui_debug_toggle = toggle_item(
       lambda: tr("UI Debug Mode"),
@@ -128,6 +140,7 @@ class DeveloperLayout(Widget):
       self._alpha_long_toggle,
       self._tss3_oracle_auto_toggle,
       self._tss3_oracle_button,
+      self._tacoma_port_button,
       self._ui_debug_toggle,
     ], line_separator=True, spacing=0)
 
@@ -147,7 +160,8 @@ class DeveloperLayout(Widget):
 
     # Hide non-release toggles on release builds
     # TODO: we can do an onroad cycle, but alpha long toggle requires a deinit function to re-enable radar and not fault
-    for item in (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle):
+    for item in (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle,
+                 self._alpha_long_toggle, self._tacoma_port_button):
       item.set_visible(not self._is_release)
 
     # CP gating
@@ -195,6 +209,10 @@ class DeveloperLayout(Widget):
       # Keep the page reachable when the kit is missing so it can report the
       # exact compatibility or installation failure.
       gui_app.push_widget(Tss3OracleBringupDialog())
+
+  def _on_tacoma_port(self):
+    if not ui_state.engaged:
+      gui_app.push_widget(TacomaPortDialog())
 
   def _on_enable_ui_debug(self, state: bool):
     self._params.put_bool("ShowDebugInfo", state, block=True)

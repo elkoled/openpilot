@@ -7,6 +7,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyFetcher
+from openpilot.selfdrive.ui.mici.layouts.settings.tacoma_port import TacomaPortPage
 from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import Tss3OracleBringupPage
 from openpilot.selfdrive.ui.tss3_oracle_runner import tool_available
 from openpilot.selfdrive.car.toyota_tss3_oracle_kit import tss3_fingerprints
@@ -102,6 +103,12 @@ class DeveloperLayoutMici(NavScroller):
     )
     self._tss3_oracle_button.set_click_callback(self._on_tss3_oracle_bringup)
 
+    self._tacoma_port_button = BigButton(
+      "tacoma port capture", "OPEN",
+      description="One-tap Tacoma UDS/EPS CPU scan, passive CAN census, guided bookmark capture, and readiness analysis."
+    )
+    self._tacoma_port_button.set_click_callback(self._on_tacoma_port)
+
     self._debug_mode_toggle = BigParamControl("ui debug mode", "ShowDebugInfo",
                                               toggle_callback=lambda checked: (gui_app.set_show_touches(checked), gui_app.set_show_fps(checked)),
                                               description="Show touch locations and the UI frame rate.")
@@ -116,6 +123,7 @@ class DeveloperLayoutMici(NavScroller):
       self._alpha_long_toggle,
       self._tss3_oracle_auto_toggle,
       self._tss3_oracle_button,
+      self._tacoma_port_button,
       self._debug_mode_toggle,
       self._navigation_toggle,
     ])
@@ -136,8 +144,9 @@ class DeveloperLayoutMici(NavScroller):
     onroad_blocked_toggles = (self._adb_toggle, self._joystick_toggle, self._tss3_oracle_auto_toggle)
     release_blocked_toggles = (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle,
                                self._alpha_long_toggle, self._navigation_toggle, self._tss3_oracle_auto_toggle,
-                               self._tss3_oracle_button)
-    engaged_blocked_toggles = (self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle)
+                               self._tss3_oracle_button, self._tacoma_port_button)
+    engaged_blocked_toggles = (self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle,
+                               self._tacoma_port_button)
 
     # Hide non-release toggles on release builds
     for item in release_blocked_toggles:
@@ -206,6 +215,10 @@ class DeveloperLayoutMici(NavScroller):
       # The page owns compatibility diagnostics. Keep it reachable when the
       # tool is missing or malformed so collaborators see the exact fix.
       gui_app.push_widget(Tss3OracleBringupPage())
+
+  def _on_tacoma_port(self):
+    if not ui_state.engaged:
+      gui_app.push_widget(TacomaPortPage())
 
   def _on_joystick_debug_mode(self, state: bool):
     ui_state.params.put_bool("JoystickDebugMode", state, block=True)

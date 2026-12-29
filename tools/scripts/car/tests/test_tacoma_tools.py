@@ -1,9 +1,14 @@
+import json
+import tempfile
+import time
 import unittest
+from pathlib import Path
 
 from opendbc.can import CANPacker
 from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota.tss3 import SIGNER_SID
 from opendbc.car.toyota.values import CAR, DBC
+from openpilot.selfdrive.ui.tacoma_port_runner import TacomaPortRunner
 from tools.scripts.car.analyze_tacoma_route import RELAY_SETTLE_NS, analyze_can_frames, classify_eps_f181, decode_tacoma_vin
 from tools.scripts.car.collect_tacoma_port_data import _tx_addr_from_discovered_rx, partition_query_batches
 
@@ -210,6 +215,60 @@ class TestTacomaTools(unittest.TestCase):
     self.assertEqual(batches[1:], [[(0x750, 0x6D)], [(0x750, 0x0F)]])
     self.assertEqual(_tx_addr_from_discovered_rx(0x7A9), 0x7A1)
     self.assertIsNone(_tx_addr_from_discovered_rx(0x18DAF113))
+
+  def test_tacoma_port_runner_uds_census_and_analyze(self):
+    single_payload = b"\x018965F0401000\x00\x00\x00\x00"
+    fake_uds = {
+      "vin": {"obd_1": {"addr": "0x7e8", "bus": 1, "vin": "3TYLB5JN4RT000001"}},
+      "ecus": {"eps_p5_bus0_obd0": {"ecu": "eps_p5", "dids": {"F181_app_sw": {"hex": single_payload.hex()}}}},
+      "dtcs": {"eps_p5_bus0_obd0": []},
+      "eps_cpu_summary": {"eps_p5_bus0_obd0": classify_eps_f181(single_payload)},
+    }
+    fake_census = {
+      "duration_s": 1.0,
+      "frames": [
+        {"bus": 0, "addr": "0x3bf", "addr_int": 0x3BF, "lens": [8], "hz": 1.0},
+        {"bus": 2, "addr": "0x3f6", "addr_int": 0x3F6, "lens": [8], "hz": 10.0},
+        {"bus": 2, "addr": "0x8a", "addr_int": 0x08A, "lens": [32], "hz": 50.0},
+      ],
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+      out_dir = Path(td) / "port"
+      realdata_dir = Path(td) / "realdata"
+      runner = TacomaPortRunner(out_dir=out_dir, realdata_dir=realdata_dir)
+
+      self.assertTrue(runner.start_uds_scan(uds_fn=lambda: fake_uds))
+      deadline = time.monotonic() + 3.0
+      while runner.snapshot()["busy"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+      snap = runner.snapshot()
+      self.assertFalse(snap["busy"])
+      self.assertTrue(snap["done"])
+      self.assertIn("SINGLE_CPU", snap["detail"])
+      self.assertIn("8965F0401000", snap["detail"])
+      self.assertIn("3TYLB5JN4RT000001", snap["detail"])
+
+      self.assertTrue(runner.start_can_capture(1.0, census_fn=lambda _d: fake_census))
+      deadline = time.monotonic() + 3.0
+      while runner.snapshot()["busy"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+      snap = runner.snapshot()
+      self.assertTrue(snap["done"])
+      self.assertIn("gas 0x3BF", snap["detail"])
+      self.assertIn("BSM: yes", snap["detail"])
+
+      self.assertTrue(runner.start_analyze())
+      deadline = time.monotonic() + 3.0
+      while runner.snapshot()["busy"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+      snap = runner.snapshot()
+      self.assertTrue(snap["done"])
+      self.assertIn("SINGLE_CPU", snap["detail"])
+      analysis_path = Path(snap["output_path"])
+      self.assertTrue(analysis_path.is_file())
+      saved = json.loads(analysis_path.read_text(encoding="utf-8"))
+      self.assertEqual(saved["eps_architecture"]["architecture"], "single_cpu")
 
 
 if __name__ == "__main__":
