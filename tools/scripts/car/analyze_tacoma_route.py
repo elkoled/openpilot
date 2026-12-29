@@ -140,18 +140,23 @@ def _extract_eps_architecture(car_fw: list[dict] | None, manifest: dict | None) 
         return {**res, "source": "carParams.carFw"}
     except ValueError:
       pass
-  for key, rec in (manifest or {}).get("uds", {}).get("ecus", {}).items():
-    if not isinstance(rec, dict):
-      continue
-    if rec.get("ecu") in ("eps_p5", "eps_p6_29bit"):
-      f181 = rec.get("dids", {}).get("F181_app_sw", {})
-      if f181.get("hex"):
-        try:
-          res = classify_eps_f181(bytes.fromhex(f181["hex"]))
-          if res["architecture"] != "unknown":
-            return {**res, "source": f"manifest:{key}"}
-        except ValueError:
-          pass
+  uds = manifest.get("uds") if isinstance(manifest, dict) else None
+  ecus = uds.get("ecus") if isinstance(uds, dict) else None
+  if isinstance(ecus, dict):
+    for key, rec in ecus.items():
+      if not isinstance(rec, dict):
+        continue
+      if rec.get("ecu") in ("eps_p5", "eps_p6_29bit"):
+        dids = rec.get("dids")
+        f181 = dids.get("F181_app_sw") if isinstance(dids, dict) else None
+        raw_hex = f181.get("hex") if isinstance(f181, dict) else None
+        if isinstance(raw_hex, str) and raw_hex:
+          try:
+            res = classify_eps_f181(bytes.fromhex(raw_hex))
+            if res["architecture"] != "unknown":
+              return {**res, "source": f"manifest:{key}"}
+          except ValueError:
+            pass
   return {"cpu_count": None, "architecture": "unknown", "calibration_ids": [], "source": "none"}
 
 
@@ -433,16 +438,16 @@ def load_route_or_log(
       try:
         parsed = json.loads(mpath.read_text(encoding="utf-8"))
         manifest = parsed if isinstance(parsed, dict) else None
-      except (OSError, json.JSONDecodeError):
+      except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         manifest = None
       if isinstance(manifest, dict):
-        uds_vin = manifest.get("uds", {})
-        vin_map = uds_vin.get("vin", {}) if isinstance(uds_vin, dict) else {}
+        uds_vin = manifest.get("uds")
+        vin_map = uds_vin.get("vin") if isinstance(uds_vin, dict) else None
         if isinstance(vin_map, dict):
           for v in vin_map.values():
             if isinstance(v, dict):
-              cand = v.get("vin", "")
-              if cand and cand != VIN_UNKNOWN and is_valid_vin(cand):
+              cand = v.get("vin")
+              if isinstance(cand, str) and cand and cand != VIN_UNKNOWN and is_valid_vin(cand):
                 car_vin = cand
                 break
 

@@ -45,30 +45,22 @@ def _active_tacoma_scan_hold() -> bool:
     raw = TACOMA_SCAN_OFFROAD_HOLD_PATH.read_text(encoding="utf-8").strip()
     pid_text, token = raw.split(" ", 1)
     if not token:
-      raise ValueError("empty hold token")
+      return False
     pid = int(pid_text)
     os.kill(pid, 0)
     try:
       stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
       rp = stat.rfind(")")
       if rp != -1 and stat[rp + 2:rp + 3] in ("Z", "X", "x"):
-        raise ProcessLookupError("zombie")
+        return False
     except FileNotFoundError:
-      raise ProcessLookupError("missing proc") from None
+      return False
     return True
-  except FileNotFoundError:
-    # Never unlink on FileNotFoundError: a hold file could be published concurrently
-    return False
   except PermissionError:
-    # Another UID owns the PID or file; assume live and do not attempt unprivileged unlink
+    # Another UID owns the PID or file; assume live
     return True
-  except (ProcessLookupError, ValueError):
-    try:
-      TACOMA_SCAN_OFFROAD_HOLD_PATH.unlink(missing_ok=True)
-    except OSError:
-      pass
-    return False
-  except OSError:
+  except (FileNotFoundError, ProcessLookupError, ValueError, OSError, UnicodeDecodeError):
+    # Never unlink here so a concurrently published hold file cannot be deleted
     return False
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle

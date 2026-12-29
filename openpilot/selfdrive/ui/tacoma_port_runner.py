@@ -133,8 +133,20 @@ def _read_json_safe(path: Path | None) -> dict[str, Any] | None:
   try:
     data = json.loads(path.read_text(encoding="utf-8"))
     return data if isinstance(data, dict) else None
-  except (OSError, json.JSONDecodeError):
+  except (OSError, UnicodeDecodeError, json.JSONDecodeError):
     return None
+
+
+def _extract_manifest_vin(manifest: dict[str, Any] | None) -> str:
+  uds = manifest.get("uds") if isinstance(manifest, dict) else None
+  vin_map = uds.get("vin") if isinstance(uds, dict) else None
+  if isinstance(vin_map, dict):
+    for v in vin_map.values():
+      if isinstance(v, dict):
+        cand = v.get("vin")
+        if isinstance(cand, str) and cand:
+          return cand
+  return ""
 
 
 class TacomaPortRunner:
@@ -516,11 +528,8 @@ class TacomaPortRunner:
 
         if kind == "log":
           frames, car_vin, car_fw, relay_intervals, companion, relay_malfunction = load_route_or_log(str(target_path))
-          if not car_vin and companion:
-            for v in companion.get("uds", {}).get("vin", {}).values():
-              if isinstance(v, dict) and v.get("vin"):
-                car_vin = v["vin"]
-                break
+          if not car_vin:
+            car_vin = _extract_manifest_vin(companion)
           report = analyze_can_frames(
             frames,
             car_vin=car_vin,
@@ -538,11 +547,7 @@ class TacomaPortRunner:
           manifest_data = _read_json_safe(target_path)
           if manifest_data is None:
             raise ValueError(f"Unreadable manifest: {target_path.name}")
-          car_vin = ""
-          for v in manifest_data.get("uds", {}).get("vin", {}).values():
-            if isinstance(v, dict) and v.get("vin"):
-              car_vin = v["vin"]
-              break
+          car_vin = _extract_manifest_vin(manifest_data)
           report = analyze_can_frames([], car_vin=car_vin, manifest=manifest_data)
           out_name = target_path.name.removesuffix(".manifest.json") + ".analysis.json"
 

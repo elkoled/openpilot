@@ -316,6 +316,21 @@ class TestTacomaTools(unittest.TestCase):
     with self.assertRaises(VehicleNotParkedError):
       guard.check_aborted()
 
+    # Wheel-speed fault flag set even at 0.0 kph must abort immediately
+    ws_flt_addr, ws_flt_dat, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {
+      "WHEEL_SPEED_FL": 0.0, "WHEEL_SPEED_FR": 0.0, "WHEEL_SPEED_RL": 0.0, "WHEEL_SPEED_RR": 0.0,
+      "WHEEL_SPEED_FL_FAULT": 1,
+    })
+    with self.assertRaises(VehicleNotParkedError):
+      _Bus0StandstillGuard().check_frames([(ws_flt_addr, ws_flt_dat, 0)])
+
+    # Stale Park gear (>3s old) must abort even if wheel speed is fresh
+    stale_guard = _Bus0StandstillGuard(require_bus0_park=True)
+    stale_guard.check_frames([(ws_addr, ws_dat, 0), (gp_addr, gp_dat, 0)])
+    stale_guard._last_gear_mono = time.monotonic() - 4.0
+    with self.assertRaises(VehicleNotParkedError):
+      stale_guard.check_external()
+
     # Non-Park gas gear (0x3BF Drive=16) aborts immediately
     gp_d_addr, gp_d_dat, _ = packer.make_can_msg("GEAR_PACKET", 0, {"GEAR": 16})
     with self.assertRaises(VehicleNotParkedError):
@@ -493,17 +508,23 @@ class TestTacomaTools(unittest.TestCase):
       self.assertFalse(snap["done"])
       self.assertIn("No CAN frames", snap["title"])
 
-      # Corrupt and non-dict sibling manifests must not crash load_route_or_log
+      # Corrupt, invalid UTF-8, non-dict, null-uds, and numeric-VIN sibling manifests must not crash
       import zstandard as zstd
       zst_path = out_dir / "corrupt_sibling.can.zst"
       zst_path.write_bytes(zstd.ZstdCompressor().compress(b""))
       sib_manifest = out_dir / "corrupt_sibling.manifest.json"
-      for bad_text in ("{corrupt json", "[]", "null"):
-        sib_manifest.write_text(bad_text, encoding="utf-8")
+      for bad_bytes in (b"{corrupt json", b"\xff\xfe\xfd", b"[]", b"null"):
+        sib_manifest.write_bytes(bad_bytes)
         frames, vin, _fw, _rel, man, _rm = load_route_or_log(str(zst_path))
         self.assertEqual(frames, [])
         self.assertEqual(vin, "")
         self.assertIsNone(man)
+      for weird_dict in (b'{"uds": null}', b'{"uds": {"vin": {"a": {"vin": 12345}}, "ecus": null}}'):
+        sib_manifest.write_bytes(weird_dict)
+        frames, vin, _fw, _rel, man, _rm = load_route_or_log(str(zst_path))
+        self.assertEqual(vin, "")
+        rep = analyze_can_frames(frames, car_vin=vin, manifest=man)
+        self.assertEqual(rep["eps_architecture"]["architecture"], "unknown")
 
 
 if __name__ == "__main__":

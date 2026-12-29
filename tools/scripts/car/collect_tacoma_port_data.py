@@ -39,6 +39,7 @@ from tools.scripts.car.analyze_tacoma_route import classify_eps_f181
 DIRECT_PANDA_LEASE_LOCK_PATH = Path("/tmp/openpilot-pandad-direct-lease.lock")
 BUS0_STANDSTILL_SNIFF_S = 1.2
 BUS0_WHEEL_SPEED_STALE_S = 2.0
+BUS0_GEAR_STALE_S = 3.0
 MAX_PARKED_WHEEL_SPEED_KPH = 0.5
 
 
@@ -61,6 +62,7 @@ class _Bus0StandstillGuard:
     self._ws_seen_parked = False
     self._gear_seen_park = False
     self._last_ws_mono: float | None = None
+    self._last_gear_mono: float | None = None
 
   def _abort(self, reason: str) -> None:
     if self._aborted_reason is None:
@@ -77,9 +79,12 @@ class _Bus0StandstillGuard:
       ok, reason = self._is_safe_fn()
       if not ok:
         self._abort(f"UDS scan blocked: {reason}")
-    if self._require_bus0_park and self._last_ws_mono is not None:
-      if time.monotonic() - self._last_ws_mono > BUS0_WHEEL_SPEED_STALE_S:
+    if self._require_bus0_park:
+      now = time.monotonic()
+      if self._last_ws_mono is not None and now - self._last_ws_mono > BUS0_WHEEL_SPEED_STALE_S:
         self._abort("Bus-0 wheel speed signal went stale - UDS scan aborted")
+      if self._last_gear_mono is not None and now - self._last_gear_mono > BUS0_GEAR_STALE_S:
+        self._abort("Bus-0 Park gear signal went stale - UDS scan aborted")
 
   def require_initial_confirmation(self) -> None:
     self.check_external()
@@ -101,6 +106,12 @@ class _Bus0StandstillGuard:
 
     if 0x0AA in updated:
       ws_all = self._cp.vl_all["WHEEL_SPEEDS"]
+      faults = (
+        list(ws_all["WHEEL_SPEED_FL_FAULT"]) + list(ws_all["WHEEL_SPEED_FR_FAULT"]) +
+        list(ws_all["WHEEL_SPEED_RL_FAULT"]) + list(ws_all["WHEEL_SPEED_RR_FAULT"])
+      )
+      if any(int(f) != 0 for f in faults):
+        self._abort("Wheel speed fault bit set on bus 0 - UDS scan aborted")
       speeds = (
         list(ws_all["WHEEL_SPEED_FL"]) + list(ws_all["WHEEL_SPEED_FR"]) +
         list(ws_all["WHEEL_SPEED_RL"]) + list(ws_all["WHEEL_SPEED_RR"])
@@ -117,6 +128,7 @@ class _Bus0StandstillGuard:
         if gear != 128:
           self._abort(f"Vehicle not in Park (0x3BF gear={gear}) - UDS scan aborted")
       self._gear_seen_park = True
+      self._last_gear_mono = now
 
     if 0x127 in updated:
       for g in self._cp.vl_all["GEAR_PACKET_HYBRID"]["GEAR"]:
@@ -124,6 +136,7 @@ class _Bus0StandstillGuard:
         if gear != 0:
           self._abort(f"Vehicle not in Park (0x127 gear={gear}) - UDS scan aborted")
       self._gear_seen_park = True
+      self._last_gear_mono = now
 
 EXT_DIAG_REQUEST = b'\x10\x03'
 EXT_DIAG_RESPONSE = b'\x50\x03'
@@ -245,7 +258,10 @@ def _existing_live_lease(path: Path) -> str | None:
     except FileNotFoundError:
       return None
     return raw
-  except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, OSError):
+  except PermissionError:
+    # Another UID owns the lease file or live PID; fail closed
+    return "foreign-permission-denied"
+  except (FileNotFoundError, ProcessLookupError, ValueError, OSError, UnicodeDecodeError):
     return None
 
 
@@ -328,41 +344,50 @@ def direct_panda_lease(timeout_s: float = 5.0, offroad_wait_s: float = 6.0):
     raise
   finally:
     cleanup_errors: list[str] = []
-    if panda is not None:
-      for step_name, fn in (
-        ("set_obd(False)", lambda: panda.set_obd(False)),
-        ("set_safety_mode(noOutput)", lambda: panda.set_safety_mode(CarParams.SafetyModel.noOutput)),
-        ("close()", lambda: panda.close()),
-      ):
-        try:
-          fn()
-        except Exception as exc:
-          cleanup_errors.append(f"{step_name}: {type(exc).__name__}: {exc}")
-    if lease_written:
-      try:
-        if DIRECT_PANDA_LEASE_PATH.read_text(encoding="utf-8").strip() == lease:
-          DIRECT_PANDA_LEASE_PATH.unlink(missing_ok=True)
-      except FileNotFoundError:
-        pass
-      # Give pandad a brief moment to see the release before lifting the offroad hold
-      release_deadline = time.monotonic() + 1.0
-      while time.monotonic() < release_deadline:
-        try:
-          if DIRECT_PANDA_LEASE_READY_PATH.read_text(encoding="utf-8").strip() != lease:
-            break
-        except FileNotFoundError:
-          break
-        time.sleep(0.02)
-    if hold_written:
-      try:
-        if TACOMA_SCAN_OFFROAD_HOLD_PATH.read_text(encoding="utf-8").strip() == lease:
-          TACOMA_SCAN_OFFROAD_HOLD_PATH.unlink(missing_ok=True)
-      except FileNotFoundError:
-        pass
     try:
-      fcntl.flock(lock_fd, fcntl.LOCK_UN)
+      if panda is not None:
+        for step_name, fn in (
+          ("set_obd(False)", lambda: panda.set_obd(False)),
+          ("set_safety_mode(noOutput)", lambda: panda.set_safety_mode(CarParams.SafetyModel.noOutput)),
+          ("close()", lambda: panda.close()),
+        ):
+          try:
+            fn()
+          except Exception as exc:
+            cleanup_errors.append(f"{step_name}: {type(exc).__name__}: {exc}")
+      if lease_written:
+        try:
+          if DIRECT_PANDA_LEASE_PATH.read_text(encoding="utf-8").strip() == lease:
+            DIRECT_PANDA_LEASE_PATH.unlink(missing_ok=True)
+        except FileNotFoundError:
+          pass
+        except (OSError, UnicodeDecodeError) as exc:
+          cleanup_errors.append(f"lease unlink: {type(exc).__name__}: {exc}")
+        # Give pandad a brief moment to see the release before lifting the offroad hold
+        release_deadline = time.monotonic() + 1.0
+        while time.monotonic() < release_deadline:
+          try:
+            if DIRECT_PANDA_LEASE_READY_PATH.read_text(encoding="utf-8").strip() != lease:
+              break
+          except FileNotFoundError:
+            break
+          except (OSError, UnicodeDecodeError) as exc:
+            cleanup_errors.append(f"lease ready check: {type(exc).__name__}: {exc}")
+            break
+          time.sleep(0.02)
+      if hold_written:
+        try:
+          if TACOMA_SCAN_OFFROAD_HOLD_PATH.read_text(encoding="utf-8").strip() == lease:
+            TACOMA_SCAN_OFFROAD_HOLD_PATH.unlink(missing_ok=True)
+        except FileNotFoundError:
+          pass
+        except (OSError, UnicodeDecodeError) as exc:
+          cleanup_errors.append(f"hold unlink: {type(exc).__name__}: {exc}")
     finally:
-      os.close(lock_fd)
+      try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+      finally:
+        os.close(lock_fd)
     if cleanup_errors:
       detail = ", ".join(cleanup_errors)
       if primary_exc is None:
@@ -718,9 +743,11 @@ class TacomaWizardSession:
           for raw in messaging.drain_sock_raw(can_sock):
             can_f.write(raw)
             evt = messaging.log_from_bytes(raw)
+            n_frames = len(evt.can)
             with self._lock:
               self._last_mono = evt.logMonoTime
-              self._can_packets += 1
+              if n_frames > 0:
+                self._can_packets += n_frames
             got = True
           if not got:
             time.sleep(0.01)
